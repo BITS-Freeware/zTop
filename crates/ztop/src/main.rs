@@ -527,7 +527,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             if once {
                 return connect_once(collector, target);
             }
-            let mut collector = collector;
+            // Fetched on its own thread, so an agent that stops answering
+            // never freezes the keys for the fetch's whole timeout.
+            let mut collector = ztop_core::collector::Background::new(collector)?;
             ztop_tui::run(&mut collector, &cli.pids, config, flags)?;
         }
         Some(Command::Replay { dir }) => {

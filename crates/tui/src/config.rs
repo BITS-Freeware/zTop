@@ -323,10 +323,33 @@ impl Config {
     }
 
     /// Load from an explicit path (also the seam tests use).
+    ///
+    /// A file that does not parse is copied to `<name>.bak` first, and
+    /// the run says so: the next save writes the defaults over it, and
+    /// before this the person's settings were lost without a word.
     pub fn load_from(path: &Path) -> Self {
-        match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
-            Err(_) => Self::default(),
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        match serde_json::from_str(&text) {
+            Ok(config) => config,
+            Err(error) => {
+                let mut backup = path.as_os_str().to_owned();
+                backup.push(".bak");
+                let backup = PathBuf::from(backup);
+                match std::fs::write(&backup, &text) {
+                    Ok(()) => eprintln!(
+                        "ztop: {} could not be read ({error}); it was copied to {} and the defaults are used",
+                        path.display(),
+                        backup.display()
+                    ),
+                    Err(copy) => eprintln!(
+                        "ztop: {} could not be read ({error}) or copied aside ({copy}); the defaults are used",
+                        path.display()
+                    ),
+                }
+                Self::default()
+            }
         }
     }
 
@@ -459,5 +482,21 @@ mod tests {
         }
         let path = PathBuf::from("/tmp/other/ztop/config.json");
         assert_eq!(display_path(&path), "/tmp/other/ztop/config.json");
+    }
+
+    /// Nit: a config file that did not parse was replaced by the
+    /// defaults at the next save, with nothing kept.
+    #[test]
+    fn a_malformed_config_is_kept_aside() {
+        let dir = std::env::temp_dir().join(format!("ztop-config-bak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("config.json");
+        std::fs::write(&path, "{ not json").expect("write");
+        assert_eq!(Config::load_from(&path), Config::default());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("config.json.bak")).expect("backup"),
+            "{ not json"
+        );
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -185,11 +185,11 @@ pub fn write_fixture(
         let path = format!("data/{}", input.name);
         let kind = match &input.data {
             FixtureData::Text(text) => {
-                fs::write(dir.join(&path), text)?;
+                write_private(&dir.join(&path), text.as_bytes())?;
                 FixtureKind::Text
             }
             FixtureData::Bytes(bytes) => {
-                fs::write(dir.join(&path), bytes)?;
+                write_private(&dir.join(&path), bytes)?;
                 FixtureKind::Bytes
             }
         };
@@ -210,6 +210,27 @@ pub fn write_fixture(
     };
     serde_json::to_writer_pretty(fs::File::create(dir.join("manifest.json"))?, &manifest)?;
     Ok(inputs.len())
+}
+
+/// Write a captured input readable by its owner only: a capture holds
+/// every process's command line, which can carry secrets passed as
+/// arguments.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        // A file that already existed keeps its mode through open; narrow it.
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    std::io::Write::write_all(&mut file, bytes)
 }
 
 /// Entry names are path components under `data/`; keep them boring and safe.
@@ -244,6 +265,32 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ztop-fixture-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         dir
+    }
+
+    /// Nit: captured inputs, every command line among them, were
+    /// written with the default umask.
+    #[cfg(unix)]
+    #[test]
+    fn captured_inputs_are_the_owners_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempdir("private");
+        fs::create_dir_all(dir.join("data")).expect("dir");
+        let widened = dir.join("data/proc_cmdlines");
+        fs::write(&widened, "old").expect("write");
+        fs::set_permissions(&widened, fs::Permissions::from_mode(0o644)).expect("chmod");
+        let inputs = [
+            CapturedInput::text("proc_cmdlines", "app --password hunter2\n"),
+            CapturedInput::bytes("sysctl-kern_boottime", vec![0; 16]),
+        ];
+        write_fixture(&dir, "linux", "6.1.0-test", &inputs).expect("write");
+        for name in ["data/proc_cmdlines", "data/sysctl-kern_boottime"] {
+            let mode = fs::metadata(dir.join(name))
+                .expect("file")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{name}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

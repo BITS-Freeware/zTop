@@ -67,4 +67,212 @@ pub trait Collector {
     fn is_local(&self) -> bool {
         true
     }
+
+    /// Start a sample for a caller that must not wait on it, such as
+    /// the TUI's event loop. The default samples at once and returns
+    /// the result; a collector that samples on another thread
+    /// ([`Background`]) returns `None` and hands the result to
+    /// [`Collector::ready_sample`] when it lands.
+    fn begin_sample(&mut self) -> Option<Result<Sample, CollectError>> {
+        Some(self.sample())
+    }
+
+    /// The result of the sample [`Collector::begin_sample`] started, once
+    /// it is ready; `None` while it is still being taken (and always for
+    /// a collector that samples at once).
+    fn ready_sample(&mut self) -> Option<Result<Sample, CollectError>> {
+        None
+    }
+}
+
+/// What [`Background`]'s worker thread is asked to do.
+enum Job {
+    Sample,
+    WantThreads(bool),
+    WantProcessesEvery(std::time::Duration),
+    Execute(
+        Plan,
+        std::sync::mpsc::Sender<Vec<(u32, Result<(), String>)>>,
+    ),
+}
+
+/// A collector that runs another on its own thread, so a slow sample
+/// (a remote agent that does not answer, up to its timeout) never holds
+/// up the caller. Before this the TUI's event loop sat in a failed
+/// fetch for up to five seconds with every key unanswered (audit F-22).
+///
+/// [`Collector::sample`] still waits for the result; the event loop
+/// uses [`Collector::begin_sample`] and [`Collector::ready_sample`]
+/// instead. Dropping it lets the worker finish what it is doing and
+/// end.
+pub struct Background {
+    jobs: std::sync::mpsc::Sender<Job>,
+    results: std::sync::mpsc::Receiver<Result<Sample, CollectError>>,
+    in_flight: bool,
+    local: bool,
+}
+
+impl Background {
+    /// Move `inner` onto a worker thread.
+    pub fn new<C: Collector + Send + 'static>(mut inner: C) -> std::io::Result<Self> {
+        let local = inner.is_local();
+        let (jobs, inbox) = std::sync::mpsc::channel::<Job>();
+        let (outbox, results) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("ztop-sampler".to_string())
+            .spawn(move || {
+                for job in inbox {
+                    match job {
+                        Job::Sample => {
+                            if outbox.send(inner.sample()).is_err() {
+                                return;
+                            }
+                        }
+                        Job::WantThreads(wanted) => inner.want_threads(wanted),
+                        Job::WantProcessesEvery(interval) => inner.want_processes_every(interval),
+                        Job::Execute(plan, reply) => {
+                            let _ = reply.send(inner.execute_plan(&plan));
+                        }
+                    }
+                }
+            })?;
+        Ok(Self {
+            jobs,
+            results,
+            in_flight: false,
+            local,
+        })
+    }
+
+    fn worker_gone() -> CollectError {
+        CollectError::Io(std::io::Error::other("the sampling thread ended"))
+    }
+}
+
+impl Collector for Background {
+    fn sample(&mut self) -> Result<Sample, CollectError> {
+        if !self.in_flight && self.jobs.send(Job::Sample).is_err() {
+            return Err(Self::worker_gone());
+        }
+        self.in_flight = false;
+        self.results
+            .recv()
+            .unwrap_or_else(|_| Err(Self::worker_gone()))
+    }
+
+    fn begin_sample(&mut self) -> Option<Result<Sample, CollectError>> {
+        if self.in_flight {
+            return None;
+        }
+        if self.jobs.send(Job::Sample).is_err() {
+            return Some(Err(Self::worker_gone()));
+        }
+        self.in_flight = true;
+        None
+    }
+
+    fn ready_sample(&mut self) -> Option<Result<Sample, CollectError>> {
+        if !self.in_flight {
+            return None;
+        }
+        match self.results.try_recv() {
+            Ok(result) => {
+                self.in_flight = false;
+                Some(result)
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.in_flight = false;
+                Some(Err(Self::worker_gone()))
+            }
+        }
+    }
+
+    fn execute_plan(&mut self, plan: &Plan) -> Vec<(u32, Result<(), String>)> {
+        let (reply, answer) = std::sync::mpsc::channel();
+        if self.jobs.send(Job::Execute(plan.clone(), reply)).is_err() {
+            return plan
+                .pids
+                .iter()
+                .map(|pid| (*pid, Err("the sampling thread ended".to_string())))
+                .collect();
+        }
+        answer.recv().unwrap_or_else(|_| {
+            plan.pids
+                .iter()
+                .map(|pid| (*pid, Err("the sampling thread ended".to_string())))
+                .collect()
+        })
+    }
+
+    fn want_threads(&mut self, wanted: bool) {
+        let _ = self.jobs.send(Job::WantThreads(wanted));
+    }
+
+    fn want_processes_every(&mut self, interval: std::time::Duration) {
+        let _ = self.jobs.send(Job::WantProcessesEvery(interval));
+    }
+
+    fn is_local(&self) -> bool {
+        self.local
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A collector whose samples take `delay` and fail with how many
+    /// were taken, which is all the test needs to tell them apart.
+    struct Slow {
+        delay: Duration,
+        taken: u32,
+    }
+
+    impl Collector for Slow {
+        fn sample(&mut self) -> Result<Sample, CollectError> {
+            std::thread::sleep(self.delay);
+            self.taken += 1;
+            Err(CollectError::Io(std::io::Error::other(format!(
+                "sample-{}",
+                self.taken
+            ))))
+        }
+
+        fn is_local(&self) -> bool {
+            false
+        }
+    }
+
+    /// Regression (audit F-22): a slow sample held the caller for its
+    /// whole length. In the background, starting one returns at once
+    /// and the result arrives later.
+    #[test]
+    fn a_slow_sample_does_not_hold_the_caller() {
+        let mut background = Background::new(Slow {
+            delay: Duration::from_millis(400),
+            taken: 0,
+        })
+        .expect("worker");
+        assert!(!background.is_local());
+        let started = Instant::now();
+        assert!(background.begin_sample().is_none());
+        assert!(background.ready_sample().is_none(), "not ready yet");
+        // A second start while one is in flight starts nothing more.
+        assert!(background.begin_sample().is_none());
+        assert!(started.elapsed() < Duration::from_millis(200));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let first = loop {
+            if let Some(result) = background.ready_sample() {
+                break result.expect_err("the fake fails").to_string();
+            }
+            assert!(Instant::now() < deadline, "the sample never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(first.ends_with("sample-1"), "{first}");
+        // The blocking form still works and takes the next one.
+        let second = background.sample().expect_err("the fake fails").to_string();
+        assert!(second.ends_with("sample-2"), "{second}");
+    }
 }

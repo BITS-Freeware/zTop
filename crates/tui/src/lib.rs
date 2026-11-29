@@ -333,6 +333,11 @@ pub struct Ui {
     /// Read-only run (`ztop --readonly`): every action that changes the
     /// system — signals, renice — is refused.
     pub readonly: bool,
+    /// The samples come from another machine (`ztop connect`). Reading
+    /// a process's environment, open files or syscalls happens on this
+    /// machine, where the same pid names a different process, so those
+    /// are refused (audit F-02).
+    pub remote: bool,
     /// A Ctrl-L arrived: the event loop clears the screen so the next
     /// frame repaints everything.
     pub redraw_requested: bool,
@@ -377,6 +382,7 @@ impl Default for Ui {
             seen: std::collections::BTreeSet::new(),
             paused: false,
             readonly: false,
+            remote: false,
             redraw_requested: false,
         }
     }
@@ -747,14 +753,17 @@ impl Ui {
         let Some(sample) = &self.sample else {
             return;
         };
+        let parents = self.parents();
+        let mut children = Vec::new();
         for process in &sample.processes {
             if process.pid != selected
                 && self.visible(process)
-                && self.ancestors(process).contains(&selected)
+                && descends_from(process, selected, &parents)
             {
-                self.tags.insert(process.pid);
+                children.push(process.pid);
             }
         }
+        self.tags.extend(children);
     }
 
     /// Clear every tag (`U`).
@@ -873,6 +882,10 @@ impl Ui {
     /// A failed read keeps the overlay closed and reports the OS error in
     /// the status line; a read is passive, so read-only mode allows it.
     pub fn open_detail(&mut self, kind: DetailKind) {
+        if self.remote {
+            self.notice = Some(REMOTE_DETAIL_NOTICE.to_string());
+            return;
+        }
         let Some(pid) = self.targets().into_iter().next() else {
             return;
         };
@@ -925,6 +938,10 @@ impl Ui {
     /// line and leave the overlay closed. Observation only, so
     /// read-only mode allows it.
     pub fn open_trace(&mut self) {
+        if self.remote {
+            self.notice = Some(REMOTE_DETAIL_NOTICE.to_string());
+            return;
+        }
         let Some(pid) = self.targets().into_iter().next() else {
             return;
         };
@@ -1087,9 +1104,9 @@ impl Ui {
             // NAME column shows when no command line was recorded.
             SortKey::Command => a
                 .command
-                .clone()
-                .unwrap_or_else(|| a.name.clone())
-                .cmp(&b.command.clone().unwrap_or_else(|| b.name.clone())),
+                .as_deref()
+                .unwrap_or(&a.name)
+                .cmp(b.command.as_deref().unwrap_or(&b.name)),
         };
         if self.descending { ord.reverse() } else { ord }
     }
@@ -1137,32 +1154,23 @@ impl Ui {
 
     /// Does any visible process descend from this pid?
     fn has_visible_descendants(&self, pid: u32) -> bool {
+        let parents = self.parents();
         self.sample.as_ref().is_some_and(|sample| {
             sample
                 .processes
                 .iter()
-                .any(|p| self.visible(p) && self.ancestors(p).contains(&pid))
+                .any(|p| self.visible(p) && descends_from(p, pid, &parents))
         })
     }
 
-    /// The pids a process descends from within one sample.
-    fn ancestors(&self, process: &Process) -> std::collections::BTreeSet<u32> {
-        let mut set = std::collections::BTreeSet::new();
-        let Some(sample) = &self.sample else {
-            return set;
-        };
-        let mut parent = process.parent;
-        while let Some(pid) = parent {
-            if !set.insert(pid) {
-                break; // parent cycles end here
-            }
-            parent = sample
-                .processes
-                .iter()
-                .find(|p| p.pid == pid)
-                .and_then(|p| p.parent);
-        }
-        set
+    /// Each process's parent in the current sample, by pid: built once
+    /// per question, so walking up the tree costs a lookup per step
+    /// instead of a scan of every process.
+    fn parents(&self) -> std::collections::HashMap<u32, Option<u32>> {
+        self.sample
+            .as_ref()
+            .map(|sample| sample.processes.iter().map(|p| (p.pid, p.parent)).collect())
+            .unwrap_or_default()
     }
 
     /// The rows the table shows, filtered and in display order: a flat
@@ -1182,57 +1190,58 @@ impl Ui {
                 })
                 .collect();
         }
-        let mut children: std::collections::BTreeMap<u32, Vec<&Process>> = Default::default();
+        // One pass to index the rows and one to group them: looking up
+        // each parent by a scan made this quadratic (audit F-30).
+        let shown: std::collections::HashSet<u32> = procs.iter().map(|p| p.pid).collect();
+        let mut children: std::collections::HashMap<u32, Vec<&Process>> = Default::default();
         let mut roots: Vec<&Process> = Vec::new();
         for p in &procs {
-            match p
-                .parent
-                .and_then(|pid| procs.iter().find(|q| q.pid == pid && q.pid != p.pid))
-            {
-                Some(parent) => children.entry(parent.pid).or_default().push(p),
+            match p.parent.filter(|pid| *pid != p.pid && shown.contains(pid)) {
+                Some(parent) => children.entry(parent).or_default().push(p),
                 None => roots.push(p),
             }
         }
-        fn hidden_descendants(
-            pid: u32,
-            children: &std::collections::BTreeMap<u32, Vec<&Process>>,
-        ) -> usize {
-            children.get(&pid).map_or(0, |kids| {
-                kids.len()
-                    + kids
-                        .iter()
-                        .map(|k| hidden_descendants(k.pid, children))
-                        .sum::<usize>()
-            })
-        }
+        // An explicit stack instead of recursion: a server can report a
+        // parent chain as deep as it likes, and recursion that deep ran
+        // out of stack. Each pid is placed once, so a parent cycle
+        // ends; its members, which no root reaches, become roots.
         fn walk<'a>(
-            list: &[&'a Process],
-            depth: usize,
-            children: &std::collections::BTreeMap<u32, Vec<&'a Process>>,
+            start: &[&'a Process],
+            children: &std::collections::HashMap<u32, Vec<&'a Process>>,
             collapsed: &std::collections::BTreeSet<u32>,
+            placed: &mut std::collections::HashSet<u32>,
             rows: &mut Vec<TreeRow<'a>>,
         ) {
-            for p in list {
-                if collapsed.contains(&p.pid) {
-                    rows.push(TreeRow {
-                        process: p,
-                        depth,
-                        hidden: hidden_descendants(p.pid, children),
-                    });
-                } else {
-                    rows.push(TreeRow {
-                        process: p,
-                        depth,
-                        hidden: 0,
-                    });
-                    if let Some(kids) = children.get(&p.pid) {
-                        walk(kids, depth + 1, children, collapsed, rows);
-                    }
+            let mut stack: Vec<(&'a Process, usize)> =
+                start.iter().rev().map(|p| (*p, 0)).collect();
+            while let Some((p, depth)) = stack.pop() {
+                if !placed.insert(p.pid) {
+                    continue;
+                }
+                let folded = collapsed.contains(&p.pid);
+                rows.push(TreeRow {
+                    process: p,
+                    depth: depth.min(MAX_TREE_DEPTH),
+                    hidden: if folded {
+                        hide_below(p.pid, children, placed)
+                    } else {
+                        0
+                    },
+                });
+                if !folded && let Some(kids) = children.get(&p.pid) {
+                    stack.extend(kids.iter().rev().map(|k| (*k, depth + 1)));
                 }
             }
         }
-        let mut rows = Vec::new();
-        walk(&roots, 0, &children, &self.collapsed, &mut rows);
+        let mut rows = Vec::with_capacity(procs.len());
+        let mut placed = std::collections::HashSet::new();
+        walk(&roots, &children, &self.collapsed, &mut placed, &mut rows);
+        let left: Vec<&Process> = procs
+            .iter()
+            .copied()
+            .filter(|p| !placed.contains(&p.pid))
+            .collect();
+        walk(&left, &children, &self.collapsed, &mut placed, &mut rows);
         rows
     }
 
@@ -1300,6 +1309,35 @@ impl Ui {
                 {
                     self.cursor = None;
                 }
+                // Tags and folds are kept by pid only while the pid still
+                // names the same process: present, and started at the
+                // same time. Otherwise a tag outlived its process and a
+                // later signal went to whatever reused the pid (audit
+                // F-12).
+                if let Some(previous) = &self.sample {
+                    let starts = |sample: &Sample| -> std::collections::HashMap<u32, Option<u64>> {
+                        sample
+                            .processes
+                            .iter()
+                            .map(|p| (p.pid, p.start_time_secs))
+                            .collect()
+                    };
+                    let before = starts(previous);
+                    let now = starts(&sample);
+                    let same = |pid: &u32| match (before.get(pid), now.get(pid)) {
+                        (_, None) => false,
+                        (Some(Some(was)), Some(Some(is))) => was == is,
+                        _ => true,
+                    };
+                    self.tags.retain(same);
+                    self.collapsed.retain(same);
+                    if let Some(selected) = self.cursor
+                        && !same(&selected)
+                    {
+                        self.cursor = None;
+                        self.follow = None;
+                    }
+                }
                 // Remember this sample's pids as the previous generation,
                 // so the next sample can tell which processes are new.
                 self.seen = sample.processes.iter().map(|p| p.pid).collect();
@@ -1354,6 +1392,51 @@ impl Ui {
 
 /// How many samples the graph meter style keeps.
 const HISTORY_LEN: usize = 120;
+
+/// The deepest indent the tree view draws; deeper rows line up at this
+/// depth instead of pushing their names off the screen.
+const MAX_TREE_DEPTH: usize = 32;
+
+/// Does `process` descend from `ancestor`, by the `parents` map? A
+/// parent cycle ends the walk.
+fn descends_from(
+    process: &Process,
+    ancestor: u32,
+    parents: &std::collections::HashMap<u32, Option<u32>>,
+) -> bool {
+    let mut seen = std::collections::HashSet::new();
+    let mut parent = process.parent;
+    while let Some(pid) = parent {
+        if pid == ancestor {
+            return true;
+        }
+        if !seen.insert(pid) {
+            return false;
+        }
+        parent = parents.get(&pid).copied().flatten();
+    }
+    false
+}
+
+/// Mark every row below a folded `pid` as placed, so none of them shows,
+/// and return how many there were. No recursion, and a cycle ends it.
+fn hide_below(
+    pid: u32,
+    children: &std::collections::HashMap<u32, Vec<&Process>>,
+    placed: &mut std::collections::HashSet<u32>,
+) -> usize {
+    let mut stack = vec![pid];
+    let mut count = 0;
+    while let Some(next) = stack.pop() {
+        for kid in children.get(&next).map(Vec::as_slice).unwrap_or_default() {
+            if placed.insert(kid.pid) {
+                count += 1;
+                stack.push(kid.pid);
+            }
+        }
+    }
+    count
+}
 
 /// A stand-in collector for platforms whose live sampler has not landed yet.
 ///
@@ -1661,20 +1744,24 @@ fn event_loop(
     let mut ui = Ui::with_config(config);
     apply_flags(&mut ui, &flags);
     ui.pid_filter = pids.iter().copied().collect();
+    ui.remote = !collector.is_local();
+    collector.want_threads(ui.show_user_threads);
     ui.apply(collector.sample());
-    // While a trace overlay is open the loop wakes in short slices so
-    // the tracer's lines reach the screen promptly; samples still land
-    // on the normal cadence.
+    // While a trace overlay is open, or a background sample is on its
+    // way, the loop wakes in short slices so the tracer's lines and the
+    // sample reach the screen promptly; samples still start on the
+    // normal cadence.
     let slice = flags.delay.min(Duration::from_millis(150));
-    let mut last_sample = std::time::Instant::now();
+    let mut pacer = Pacer::new(flags.delay, std::time::Instant::now());
+    let mut waiting = false;
     loop {
         let area = terminal.draw(|frame| draw(frame, &ui))?.area;
         ui.poll_trace();
-        let wait = if ui.trace.is_some() {
-            slice
-        } else {
-            flags.delay
-        };
+        let wait = pacer.wait(
+            std::time::Instant::now(),
+            ui.trace.is_some() || waiting,
+            slice,
+        );
         if event::poll(wait)? {
             let event = event::read()?;
             if let Event::Key(key) = event {
@@ -1687,17 +1774,22 @@ fn event_loop(
             {
                 return Ok(());
             }
-        } else if ui.trace.is_some() {
-            // A slice expired: the next draw drains the trace. Sample
-            // only when a whole delay has passed, as usual.
-            if last_sample.elapsed() >= flags.delay {
-                if !ui.paused {
-                    ui.apply(collector.sample());
-                }
-                last_sample = std::time::Instant::now();
+        }
+        if waiting && let Some(result) = collector.ready_sample() {
+            waiting = false;
+            if !ui.paused {
+                ui.apply(result);
             }
-        } else if !ui.paused {
-            ui.apply(collector.sample());
+        }
+        // Keys no longer push the next sample back: it starts when the
+        // delay since the last one has passed, however busy the keyboard
+        // is (audit F-22).
+        if !waiting && pacer.due(std::time::Instant::now()) && !ui.paused {
+            collector.want_threads(ui.show_user_threads);
+            match collector.begin_sample() {
+                Some(result) => ui.apply(result),
+                None => waiting = true,
+            }
         }
         if ui.redraw_requested {
             // Ctrl-L: drop what the terminal thinks is on screen so the
@@ -1708,9 +1800,47 @@ fn event_loop(
     }
 }
 
+/// When the event loop takes its next sample: every `delay`, measured
+/// from the last one, not from the last key.
+#[derive(Debug, Clone, Copy)]
+struct Pacer {
+    delay: Duration,
+    next: std::time::Instant,
+}
+
+impl Pacer {
+    fn new(delay: Duration, now: std::time::Instant) -> Self {
+        Self {
+            delay,
+            next: now + delay,
+        }
+    }
+
+    /// How long to wait for a key: until the next sample is due, or at
+    /// most `slice` when the loop must also wake for something else.
+    fn wait(&self, now: std::time::Instant, sliced: bool, slice: Duration) -> Duration {
+        let left = self.next.saturating_duration_since(now);
+        if sliced { left.min(slice) } else { left }
+    }
+
+    /// Whether a sample is due at `now`; when it is, the next one is
+    /// set a whole delay later.
+    fn due(&mut self, now: std::time::Instant) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now + self.delay;
+        true
+    }
+}
+
 /// What a refused action says in the status line, shared by the signal
 /// menu and the plan executor.
 const READ_ONLY_NOTICE: &str = "read-only: signals and renice are disabled";
+
+/// What the environment, open-files and trace keys say in a remote view.
+const REMOTE_DETAIL_NOTICE: &str =
+    "remote view: environment, open files and trace read this machine, so they are off";
 
 /// Execute a control plan against the collector (the local machine by
 /// default, the remote agent for a connect session) and record the
@@ -2632,7 +2762,8 @@ fn meter_placed(ui: &Ui, kind: config::MeterKind) -> bool {
 /// and the sensors line under the same rule. The default layout's one
 /// meter row is the memory/swap row the header always drew.
 fn header_height(ui: &Ui) -> u16 {
-    4 + meter_rows(ui)
+    3 + cpu_rows(ui)
+        + meter_rows(ui)
         + u16::from(io_line(ui).is_some())
         + u16::from(psi_line(ui).is_some())
         + u16::from(sensors_present(ui))
@@ -2645,8 +2776,8 @@ fn draw_header(frame: &mut Frame, ui: &Ui, area: ratatui::layout::Rect) {
     let (left, right) = meter_columns(ui);
     let meter_count = left.len().max(right.len());
     let mut constraints = vec![
-        Constraint::Length(1), // title
-        Constraint::Length(1), // cpu
+        Constraint::Length(1),            // title
+        Constraint::Length(cpu_rows(ui)), // cpu
     ];
     for _ in 0..meter_count {
         constraints.push(Constraint::Length(1)); // one layout row
@@ -3020,7 +3151,7 @@ fn title_line(ui: &Ui) -> Line<'static> {
             "  {}  up {}  {} procs{}  load {:.2} {:.2} {:.2}",
             sample.hostname,
             uptime_text(&sample.uptime),
-            sample.processes.len(),
+            process_count(sample),
             frequency_text(sample),
             sample.load_avg[0],
             sample.load_avg[1],
@@ -3028,6 +3159,13 @@ fn title_line(ui: &Ui) -> Line<'static> {
         )));
     }
     Line::from(spans)
+}
+
+/// How many processes a sample holds: its thread rows, present while
+/// the threads toggle shows them, are counted by the `thr` figure
+/// instead (audit F-27).
+fn process_count(sample: &Sample) -> usize {
+    sample.processes.iter().filter(|p| !p.is_thread).count()
 }
 
 /// The mean CPU frequency for the title (` f 3.1 GHz`), shown when the
@@ -3060,11 +3198,11 @@ fn info_line(ui: &Ui) -> Line<'static> {
     let mut spans = vec![Span::from(ztop_core::clock::local_time_text(sample.timestamp_ms)).bold()];
     spans.push(Span::from(format!(
         "  Tasks: {}, {} running",
-        sample.processes.len(),
+        process_count(sample),
         sample
             .processes
             .iter()
-            .filter(|process| process.state == "R")
+            .filter(|process| !process.is_thread && process.state == "R")
             .count(),
     )));
     if sample.threads.available {
@@ -3133,31 +3271,64 @@ fn draw_cpu_row(frame: &mut Frame, ui: &Ui, area: ratatui::layout::Rect) {
         frame.render_widget(Paragraph::new("CPU n/a"), area);
         return;
     }
-    // One wider "Avg" meter, then the per-core meters.
-    let mut constraints = vec![Constraint::Length(10)];
-    constraints.extend(vec![Constraint::Fill(1); percents.len()]);
-    let split = Layout::horizontal(constraints).split(area);
+    // One wider "Avg" meter, then the per-core meters, CORES_PER_ROW to
+    // a row. Past MAX_CORE_ROWS rows the rest are left to the average:
+    // a sample claiming a million cores once meant a million layout
+    // constraints (audit F-30).
+    let rows = Layout::vertical(vec![Constraint::Length(1); usize::from(cpu_rows(ui))]).split(area);
+    let shown = percents.len().min(CORES_PER_ROW * MAX_CORE_ROWS);
     let mean = cpu_percent_mean(sample).unwrap_or(0.0);
-    render_meter(
-        frame,
-        ui,
-        split[0],
-        mean / 100.0,
-        format!("Avg {:.0}%", mean),
-        Style::new().green(),
-        &ui.avg_history,
-    );
-    for (core, percent) in percents.iter().enumerate() {
-        let states = sample
-            .cpu
-            .state_percent
-            .get(core)
-            .copied()
-            .unwrap_or_default();
-        let width = split[core + 1].width as usize;
-        let line = core_bar_line(ui, &states, *percent, core, width);
-        frame.render_widget(Paragraph::new(line), split[core + 1]);
+    for (row, area) in rows.iter().enumerate() {
+        let first = row * CORES_PER_ROW;
+        let cores = first..(first + CORES_PER_ROW).min(shown);
+        let mut constraints = vec![Constraint::Length(10)];
+        constraints.extend(vec![Constraint::Fill(1); cores.len()]);
+        let split = Layout::horizontal(constraints).split(*area);
+        if row == 0 {
+            render_meter(
+                frame,
+                ui,
+                split[0],
+                mean / 100.0,
+                format!("Avg {:.0}%", mean),
+                Style::new().green(),
+                &ui.avg_history,
+            );
+        } else if row + 1 == rows.len() && shown < percents.len() {
+            let left = percents.len() - shown;
+            let more = format!("+{left} more");
+            let label = if more.len() <= 10 {
+                more
+            } else {
+                format!("+{left}")
+            };
+            frame.render_widget(Paragraph::new(label), split[0]);
+        }
+        for (slot, core) in cores.enumerate() {
+            let states = sample
+                .cpu
+                .state_percent
+                .get(core)
+                .copied()
+                .unwrap_or_default();
+            let width = split[slot + 1].width as usize;
+            let line = core_bar_line(ui, &states, percents[core], core, width);
+            frame.render_widget(Paragraph::new(line), split[slot + 1]);
+        }
     }
+}
+
+/// How many cores share one CPU meter row.
+const CORES_PER_ROW: usize = 16;
+
+/// The most CPU meter rows the header gives the cores.
+const MAX_CORE_ROWS: usize = 8;
+
+/// The CPU meter's row count: one per [`CORES_PER_ROW`] cores, at least
+/// one and at most [`MAX_CORE_ROWS`].
+fn cpu_rows(ui: &Ui) -> u16 {
+    let cores = ui.sample.as_ref().map_or(0, |s| s.cpu.busy_percent.len());
+    cores.div_ceil(CORES_PER_ROW).clamp(1, MAX_CORE_ROWS) as u16
 }
 
 /// Render one header meter in the configured style: the solid bar (the
@@ -7639,5 +7810,166 @@ mod tests {
             "3d 00:01:00"
         );
         assert_eq!(uptime_text(&Metric::unavailable(Unit::Seconds)), "n/a");
+    }
+
+    /// Regression (audit F-02): in a remote view the environment, open
+    /// files and trace keys read the process with the same pid on this
+    /// machine, under the remote process's name.
+    #[test]
+    fn a_remote_view_reads_nothing_from_this_machine() {
+        let mut ui = ui_with(Some(sample()), None);
+        ui.remote = true;
+        ui.cursor = Some(std::process::id());
+        ui.open_detail(DetailKind::Environment);
+        assert!(ui.detail.is_none());
+        assert_eq!(ui.notice.as_deref(), Some(REMOTE_DETAIL_NOTICE));
+        ui.notice = None;
+        ui.open_detail(DetailKind::OpenFiles);
+        assert!(ui.detail.is_none());
+        ui.open_trace();
+        assert!(ui.trace.is_none());
+        assert_eq!(ui.notice.as_deref(), Some(REMOTE_DETAIL_NOTICE));
+    }
+
+    /// Regression (audit F-12): a tag outlived its process, so a later
+    /// signal went to whatever process reused the pid.
+    #[test]
+    fn tags_and_folds_end_with_their_process() {
+        let mut ui = ui_with(Some(sample_with_tree()), None);
+        ui.tags.insert(5);
+        ui.collapsed.insert(2);
+        // Pid 5 exits: its tag goes.
+        let mut gone = sample_with_tree();
+        gone.processes.retain(|p| p.pid != 5);
+        ui.apply(Ok(gone));
+        assert!(ui.tags.is_empty());
+        assert_eq!(ui.collapsed, std::iter::once(2).collect());
+        // Pid 5 comes back as a new process: nothing is tagged.
+        ui.apply(Ok(sample_with_tree()));
+        assert!(ui.targets().is_empty());
+        // A pid reused between two samples, with a new start time, loses
+        // its tag, its fold and the cursor too.
+        ui.tags.insert(2);
+        ui.cursor = Some(2);
+        let mut reused = sample_with_tree();
+        reused.processes[1].start_time_secs = Some(1_800_000_000);
+        ui.apply(Ok(reused));
+        assert!(ui.tags.is_empty());
+        assert!(ui.collapsed.is_empty());
+        assert!(ui.targets().is_empty());
+        // A process that stays keeps its tag.
+        ui.tags.insert(3);
+        let mut same = sample_with_tree();
+        same.processes[1].start_time_secs = Some(1_800_000_000);
+        ui.apply(Ok(same));
+        assert_eq!(ui.targets(), vec![3]);
+    }
+
+    /// Regression (audit F-22): each key restarted the wait for the next
+    /// sample, so steady typing held sampling off indefinitely.
+    #[test]
+    fn keys_do_not_push_the_next_sample_back() {
+        let start = std::time::Instant::now();
+        let delay = Duration::from_secs(1);
+        let mut pacer = Pacer::new(delay, start);
+        // A key every 100 ms: each wait is what is left of the second.
+        for step in 1..10u64 {
+            let now = start + Duration::from_millis(step * 100);
+            assert!(!pacer.due(now));
+            assert_eq!(
+                pacer.wait(now, false, Duration::from_millis(150)),
+                Duration::from_millis(1000 - step * 100)
+            );
+        }
+        assert!(pacer.due(start + delay));
+        assert!(!pacer.due(start + delay), "the next one is a delay later");
+        assert!(pacer.due(start + delay * 2));
+        // A slice caps the wait while something else needs the loop.
+        assert_eq!(
+            pacer.wait(start + delay * 2, true, Duration::from_millis(150)),
+            Duration::from_millis(150)
+        );
+    }
+
+    /// Regression (audit F-27): the procs and Tasks counts included the
+    /// thread rows shown with the threads toggle.
+    #[test]
+    fn thread_rows_are_not_counted_as_processes() {
+        let mut s = sample();
+        for pid in 100..105 {
+            let mut thread = s.processes[0].clone();
+            thread.pid = pid;
+            thread.is_thread = true;
+            thread.state = "R".to_string();
+            s.processes.push(thread);
+        }
+        let mut ui = ui_with(Some(s), None);
+        ui.show_user_threads = true;
+        let lines = draw_lines(&ui, 160, 30);
+        assert!(lines[0].contains("12 procs"), "{:?}", lines[0]);
+        let info = lines
+            .iter()
+            .find(|line| line.contains("Tasks:"))
+            .expect("info line");
+        assert!(info.contains("Tasks: 12, 6 running"), "{info}");
+    }
+
+    /// Regression (audit F-30): a server could report a parent chain deep
+    /// enough to overflow the tree walk's stack, a parent cycle hid its
+    /// members, and a core count large enough to stall the layout.
+    #[test]
+    fn hostile_trees_and_core_counts_are_bounded() {
+        let mut s = sample();
+        let template = s.processes[0].clone();
+        s.processes = (1..=200_000u32)
+            .map(|pid| Process {
+                pid,
+                parent: (pid > 1).then(|| pid - 1),
+                ..template.clone()
+            })
+            .collect();
+        // Two processes that are each other's parent.
+        for (pid, parent) in [(300_001u32, 300_002u32), (300_002, 300_001)] {
+            s.processes.push(Process {
+                pid,
+                parent: Some(parent),
+                ..template.clone()
+            });
+        }
+        let mut ui = ui_with(Some(s), None);
+        ui.toggle_tree();
+        let rows = ui.ordered_rows();
+        assert_eq!(
+            rows.len(),
+            200_002,
+            "every row shows once, cycle members too"
+        );
+        assert!(rows.iter().all(|row| row.depth <= MAX_TREE_DEPTH));
+        ui.cursor = Some(1);
+        ui.toggle_collapse();
+        let rows = ui.ordered_rows();
+        assert_eq!(rows[0].hidden, 199_999);
+        assert_eq!(rows.len(), 3);
+
+        let mut wide = sample();
+        wide.cpu.busy_percent = vec![50.0; 1_000_000];
+        let ui = ui_with(Some(wide), None);
+        assert_eq!(cpu_rows(&ui), MAX_CORE_ROWS as u16);
+        let lines = draw_lines(&ui, 200, 40);
+        assert!(lines.iter().any(|line| line.contains("+999872")));
+    }
+
+    /// Nit: every core shared one row, so a large machine's meters were
+    /// too narrow to read. Past CORES_PER_ROW they wrap onto more rows.
+    #[test]
+    fn many_cores_wrap_onto_more_rows() {
+        let mut s = sample();
+        s.cpu.busy_percent = vec![25.0; 40];
+        let ui = ui_with(Some(s), None);
+        assert_eq!(cpu_rows(&ui), 3);
+        let lines = draw_lines(&ui, 200, 40);
+        assert!(lines[1].contains("Avg"), "{:?}", lines[1]);
+        assert!(lines[2].contains("16 25%"), "{:?}", lines[2]);
+        assert!(lines[3].contains("39 25%"), "{:?}", lines[3]);
     }
 }
