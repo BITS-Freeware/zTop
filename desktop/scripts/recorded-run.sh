@@ -34,14 +34,19 @@ trap 'kill $(cat "$WORK"/*.pid 2>/dev/null) 2>/dev/null || true; rm -rf "$WORK"'
 
 start_agent() { # name port
     mkdir -p "$WORK/$1"
-    env -i HOME="$WORK/$1" "$BIN" agent --tls --pair --no-advertise --port "$2" >"$WORK/$1.log" 2>&1 &
+    env -i HOME="$WORK/$1" "$BIN" agent --tls --no-advertise --port "$2" >"$WORK/$1.log" 2>&1 &
     echo $! >"$WORK/$1.pid"
 }
 seed_entry() { # name port
+    # The agent prints no code: ask it for one, as a person would with
+    # `ztop pair`, once its pairing socket answers.
     i=0
-    while ! grep -q "TLS fingerprint" "$WORK/$1.log" && [ $i -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
-    pin=$(awk '/TLS fingerprint/ {print $3}' "$WORK/$1.log")
-    code=$(awk '/Pairing code/ {print $3}' "$WORK/$1.log")
+    while ! offer=$(env -i HOME="$WORK/$1" "$BIN" pair --json 2>/dev/null) && [ $i -lt 100 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    pin=$(printf '%s' "$offer" | sed -n 's/.*"fingerprint":"\([^"]*\)".*/\1/p')
+    code=$(printf '%s' "$offer" | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')
     printf '%s|127.0.0.1|%s|%s|%s' "$1" "$2" "$pin" "$code"
 }
 

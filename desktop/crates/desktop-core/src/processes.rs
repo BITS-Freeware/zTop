@@ -67,8 +67,16 @@ impl Query {
     /// The matching processes in order. Ties fall back to the pid,
     /// ascending in both directions, so equal rows never swap places
     /// between polls.
+    ///
+    /// Thread rows, which an older agent sends among the processes, are
+    /// left out: a signal sent to a thread id reaches its whole process,
+    /// so listing one as a process offered to kill the program under a
+    /// thread's name (audit F-03).
     pub fn table<'a>(&self, processes: &'a [Process]) -> Vec<&'a Process> {
-        let mut rows: Vec<&Process> = processes.iter().filter(|p| self.matches(p)).collect();
+        let mut rows: Vec<&Process> = processes
+            .iter()
+            .filter(|p| !p.is_thread && self.matches(p))
+            .collect();
         rows.sort_by(|a, b| {
             let primary = match self.sort {
                 SortKey::Cpu => a.cpu_percent.total_cmp(&b.cpu_percent),
@@ -86,6 +94,11 @@ impl Query {
         });
         rows
     }
+}
+
+/// How many processes a sample's list holds, its thread rows left out.
+pub fn process_count(processes: &[Process]) -> usize {
+    processes.iter().filter(|p| !p.is_thread).count()
 }
 
 /// One entry of the target's signal catalog.
@@ -166,6 +179,18 @@ mod tests {
 
     fn pids(rows: &[&Process]) -> Vec<u32> {
         rows.iter().map(|p| p.pid).collect()
+    }
+
+    /// Regression (audit F-03): thread rows were listed, counted and
+    /// offered the signal menu as processes.
+    #[test]
+    fn thread_rows_are_not_processes() {
+        let mut processes = rows();
+        let mut thread = process(31, "tokio-runtime-w", "alice", 50.0, 0.5);
+        thread.is_thread = true;
+        processes.push(thread);
+        assert_eq!(pids(&Query::default().table(&processes)), [4, 12, 30, 301]);
+        assert_eq!(process_count(&processes), 4);
     }
 
     #[test]

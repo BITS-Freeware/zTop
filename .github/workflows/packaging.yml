@@ -28,7 +28,7 @@ jobs:
     # artifacts a release publishes.
     name: .deb ${{ matrix.arch }} (Debian/Ubuntu)
     runs-on: ${{ matrix.runner }}
-    container: debian:bookworm
+    container: debian:bookworm@sha256:1d04200c2ece1d4d75a2a6f8e11ebce7d86a2ae28b34bb2c9cbb3ee9f4953e75
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -45,6 +45,7 @@ jobs:
           DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git curl ca-certificates build-essential dpkg-dev apt-utils gnupg procps
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
+          persist-credentials: false
           fetch-depth: 0 # the build number is the commit count
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -95,12 +96,14 @@ jobs:
     # image is x86_64 only, so aarch64 is built by people on Arch Linux ARM, not here.
     name: Arch package (x86_64)
     runs-on: ubuntu-latest
-    container: archlinux:latest
+    container: archlinux:latest@sha256:375a401bb3c6376b37f40b6dfa25067db37ec78d0b7af67ae6315f43a0184a9d
     timeout-minutes: 45
     steps:
       - name: Install build tools
         run: pacman -Syu --noconfirm --needed base-devel git rust namcap
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
       - name: Build, lint, install, pair with and remove ztop-monitor
         run: packaging/arch/check-arch.sh ztop-monitor
 
@@ -110,6 +113,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable

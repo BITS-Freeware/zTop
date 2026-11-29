@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Hooks for recorded runs and CI, read from the environment once the
-//! saved hosts are loaded. They never run unless set.
+//! saved hosts are loaded. They never run unless set, and only debug
+//! builds have them: a release build compiles none of this.
 //!
 //! - `ZTOP_DESKTOP_SEED`: hosts to pair and add when no saved host has
 //!   that name, as `name|address|port|fingerprint|code` entries joined

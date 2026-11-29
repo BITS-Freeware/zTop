@@ -32,17 +32,17 @@ printf '{"agents":[%s]}\n' "$AGENTS" >"$WORK/agents.json"
 
 HUB_PORT=$((BASE + 3))
 mkdir -p "$WORK/hub"
-env -i HOME="$WORK/hub" "$BIN" hub --tls --pair --port "$HUB_PORT" --agents "$WORK/agents.json" >"$WORK/hub.log" 2>&1 &
+env -i HOME="$WORK/hub" "$BIN" hub --tls --port "$HUB_PORT" --agents "$WORK/agents.json" >"$WORK/hub.log" 2>&1 &
 echo $! >"$WORK/hub.pid"
+# The hub prints no code: ask it for one, as a person would with
+# `ztop pair --hub`, once its pairing socket answers.
 i=0
-# The hub prints its pairing code before it binds and its fingerprint
-# only after it has made its TLS key, so wait for both lines.
-while ! { grep -q "Pairing code" "$WORK/hub.log" && grep -q "TLS fingerprint" "$WORK/hub.log"; } && [ $i -lt 100 ]; do
+while ! offer=$(env -i HOME="$WORK/hub" "$BIN" pair --hub --json 2>/dev/null) && [ $i -lt 100 ]; do
     sleep 0.1
     i=$((i + 1))
 done
-pin=$(awk '/TLS fingerprint/ {print $3}' "$WORK/hub.log")
-code=$(awk '/Pairing code/ {print $3}' "$WORK/hub.log")
+pin=$(printf '%s' "$offer" | sed -n 's/.*"fingerprint":"\([^"]*\)".*/\1/p')
+code=$(printf '%s' "$offer" | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')
 SEED="hub-1|127.0.0.1|$HUB_PORT|$pin|$code|hub"
 
 mkdir -p "$WORK/home/.cache"

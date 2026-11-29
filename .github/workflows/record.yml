@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 name: record
 # Run by hand after changing capture.rs, fixture.rs or scrub-fixture.py:
-# it records fresh Linux fixtures on hosted runners and commits them.
+# it records fresh Linux fixtures on hosted runners and uploads each as
+# an artifact. Download them into tests/fixtures/ and open a pull
+# request: the workflow itself has read-only access and pushes nothing.
 on:
   workflow_dispatch:
 permissions:
@@ -11,11 +13,11 @@ jobs:
     name: Record fixture (x86_64)
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
-          fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -37,24 +39,21 @@ jobs:
           grep -Eq '[0-9]+ procs' "$RUNNER_TEMP/frame.txt"
           grep -q 'proc-' "$RUNNER_TEMP/frame.txt"
           echo "frame header: $(head -1 "$RUNNER_TEMP/frame.txt")"
-      - name: Commit the fixture
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add tests/fixtures/linux-x86_64
-          git commit -m "Record the Linux x86_64 fixture from CI"
-          git pull --rebase origin main
-          git push origin main
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixture-linux-x86_64
+          path: tests/fixtures/linux-x86_64
+          if-no-files-found: error
+          retention-days: 14
   record-linux-aarch64:
     name: Record fixture (aarch64)
-    needs: record-linux-x86_64
     runs-on: ubuntu-24.04-arm
     permissions:
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
-          fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -76,11 +75,9 @@ jobs:
           grep -Eq '[0-9]+ procs' "$RUNNER_TEMP/frame.txt"
           grep -q 'proc-' "$RUNNER_TEMP/frame.txt"
           echo "frame header: $(head -1 "$RUNNER_TEMP/frame.txt")"
-      - name: Commit the fixture
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add tests/fixtures/linux-aarch64
-          git commit -m "Record the Linux aarch64 fixture from CI"
-          git pull --rebase origin main
-          git push origin main
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fixture-linux-aarch64
+          path: tests/fixtures/linux-aarch64
+          if-no-files-found: error
+          retention-days: 14

@@ -15,6 +15,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -33,9 +35,14 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      # A dated nightly and a pinned cargo-fuzz, so a new nightly or a
+      # new cargo-fuzz release cannot change what this job runs. Move
+      # both on purpose.
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # nightly
         with:
-          toolchain: nightly
+          toolchain: nightly-2026-11-01
       # Install cargo-fuzz with the nightly toolchain, not the
       # runner's preinstalled rust: that one is x86_64 (Rosetta), and
       # a cargo-fuzz built with it targets x86_64-apple-darwin, which
@@ -43,7 +50,7 @@ jobs:
       # fails with E0463. An arm64 cargo-fuzz targets the native
       # aarch64-apple-darwin (decision 0059).
       - name: Install cargo-fuzz
-        run: cargo +nightly install cargo-fuzz
+        run: cargo +nightly-2026-11-01 install cargo-fuzz --version 0.13.2 --locked
       - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
         with:
           workspaces: fuzz
@@ -51,12 +58,16 @@ jobs:
       # push (decision 0057); macOS is the host where all seventeen
       # targets compile, including the macOS-only sysctl one.
       - run: scripts/fuzz-smoke.sh
+        env:
+          ZTOP_FUZZ_TOOLCHAIN: nightly-2026-11-01
   macos:
     name: macOS
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable

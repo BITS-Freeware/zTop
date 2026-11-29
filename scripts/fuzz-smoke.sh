@@ -1,9 +1,10 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT OR Apache-2.0
 #
-# A short fuzz smoke of every network-facing parser: each target runs a
-# small number of executions, enough to prove the target builds and the
-# parser survives malformed input without panicking. Long runs stay
+# A short fuzz smoke of every network-facing parser: each target runs
+# 20,000 executions or 60 seconds, whichever ends first, enough to prove
+# the target builds and the parser survives malformed input without
+# panicking. Long runs stay
 # manual: `cargo +nightly fuzz run <target>` from fuzz/ (see
 # docs/decisions/0057 for why the targets live outside the workspace).
 #
@@ -13,8 +14,10 @@
 set -eu
 cd "$(dirname "$0")/../fuzz"
 
-runs="${ZTOP_FUZZ_RUNS:-1000}"
+runs="${ZTOP_FUZZ_RUNS:-20000}"
 max_len="${ZTOP_FUZZ_MAX_LEN:-8192}"
+max_time="${ZTOP_FUZZ_MAX_TIME:-60}"
+toolchain="${ZTOP_FUZZ_TOOLCHAIN:-nightly}"
 status=0
 # If the script dies for any reason (including a set -e kill inside the
 # annotation path itself), say in which phase, so the failure is visible
@@ -28,8 +31,8 @@ trap 'rc=$?
 for target in $(ls fuzz_targets/*.rs | sed 's|fuzz_targets/||; s|\.rs$||' | sort); do
     where="target $target"
     printf 'fuzz-smoke: %s (-runs=%s)\n' "$target" "$runs"
-    if cargo +nightly fuzz run "$target" --sanitizer none -- \
-        -runs="$runs" -max_len="$max_len" >/dev/null 2>&1
+    if cargo "+$toolchain" fuzz run "$target" --sanitizer none -- \
+        -runs="$runs" -max_len="$max_len" -max_total_time="$max_time" >/dev/null 2>&1
     then
         printf 'fuzz-smoke: %s ok\n' "$target"
     else
@@ -37,8 +40,8 @@ for target in $(ls fuzz_targets/*.rs | sed 's|fuzz_targets/||; s|\.rs$||' | sort
         # Re-run with the output captured, and surface the reason as a
         # workflow command so it survives in the run's annotations even
         # where the step log itself is not readable.
-        out="$(cargo +nightly fuzz run "$target" --sanitizer none -- \
-            -runs="$runs" -max_len="$max_len" 2>&1 || true)"
+        out="$(cargo "+$toolchain" fuzz run "$target" --sanitizer none -- \
+            -runs="$runs" -max_len="$max_len" -max_total_time="$max_time" 2>&1 || true)"
         printf '%s\n' "$out"
         # Join the tail of the output into one workflow-command message
         # (newlines as %0A). awk, not sed: the label-loop idiom is GNU

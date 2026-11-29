@@ -52,7 +52,11 @@ impl ProcessTable {
             .hexpand(true)
             .build();
         // A recorded run may start with a search (see hooks.rs).
-        let preset = std::env::var("ZTOP_DESKTOP_SEARCH").unwrap_or_default();
+        let preset = if cfg!(debug_assertions) {
+            std::env::var("ZTOP_DESKTOP_SEARCH").unwrap_or_default()
+        } else {
+            String::new()
+        };
         let labels: Vec<&str> = SortKey::ALL.iter().map(|k| k.label()).collect();
         let sort = gtk::DropDown::from_strings(&labels);
         sort.set_tooltip_text(Some("Sort by"));
@@ -204,7 +208,8 @@ impl ProcessTable {
             }
         }
         self.list.set_visible(!table.is_empty());
-        self.count.set_label(&match (table.len(), processes.len()) {
+        let all = ztop_desktop_core::processes::process_count(&processes);
+        self.count.set_label(&match (table.len(), all) {
             (0, _) => "No process matches.".to_string(),
             (shown, all) if shown > ROWS => {
                 format!("The first {ROWS} of {shown} matching, {all} in all.")

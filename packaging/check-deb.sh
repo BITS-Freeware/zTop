@@ -141,7 +141,9 @@ gpg --batch --passphrase '' --quick-gen-key "zTop apt check <check@ztop.invalid>
 FPR="$(gpg --list-keys --with-colons | awk -F: '/^fpr/{print $10; exit}')"
 gpg --export "$FPR" > "$WORK/check-keyring.gpg"
 packaging/build-deb.sh --skip-build --build "$NEXT" --out "$WORK/next" >/dev/null
-packaging/build-apt-repo.sh --out "$REPO" --key-id "$FPR" "$WORK"/next/ztop_*.deb
+packaging/build-apt-repo.sh --out "$REPO" --key-id "$FPR" --valid-days 30 "$WORK"/next/ztop_*.deb
+grep -q '^Valid-Until: ' "$REPO/dists/stable/Release" \
+  || fail "the signed index has no Valid-Until, so an old one could be replayed"
 chmod -R a+rX "$REPO"
 
 step "Point the installed package at the local repository"

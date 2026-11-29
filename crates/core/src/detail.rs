@@ -170,6 +170,7 @@ fn parse_procargs2(buffer: &[u8]) -> Option<Vec<String>> {
 /// One `proc_fdinfo` entry from `PROC_PIDLISTFDS`.
 #[cfg(target_os = "macos")]
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct ProcFdInfo {
     fd: i32,
     fdtype: u32,
@@ -216,14 +217,18 @@ fn macos_files(pid: u32) -> Result<Vec<String>, String> {
             std::io::Error::last_os_error()
         ));
     }
-    let mut buffer = vec![0u8; list_size as usize];
+    // A buffer of the record type itself, so its rows are aligned for
+    // it: viewing a byte vector as records had no alignment guarantee.
+    let slots = (list_size as usize).div_ceil(std::mem::size_of::<ProcFdInfo>());
+    let mut buffer = vec![ProcFdInfo { fd: 0, fdtype: 0 }; slots];
+    let bytes = i32::try_from(slots * std::mem::size_of::<ProcFdInfo>()).unwrap_or(i32::MAX);
     let filled = unsafe {
         proc_pidinfo(
             pid as i32,
             PROC_PIDLISTFDS,
             0,
             buffer.as_mut_ptr().cast(),
-            list_size,
+            bytes,
         )
     };
     if filled <= 0 {
@@ -235,9 +240,8 @@ fn macos_files(pid: u32) -> Result<Vec<String>, String> {
     // Count from what the second call actually filled: an fd can close
     // between the two calls, and counting from the first call's size
     // would read zero-filled tail rows (fd 0, garbage type).
-    let count = filled as usize / std::mem::size_of::<ProcFdInfo>();
-    let entries: &[ProcFdInfo] =
-        unsafe { std::slice::from_raw_parts(buffer.as_ptr().cast(), count) };
+    let count = (filled as usize / std::mem::size_of::<ProcFdInfo>()).min(buffer.len());
+    let entries = &buffer[..count];
     let mut rows = Vec::with_capacity(count);
     for entry in entries {
         let fd = entry.fd;
