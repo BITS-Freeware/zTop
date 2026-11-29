@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agent history answers cover at most an hour, and at most two are built at once.
 - The TLS key, the state directory and the hub's history database are private (0600 and 0700) from the moment they exist; the tokens file is written atomically, and a corrupt one is moved aside loudly instead of silently disabling persistence.
 - The hub's bundled SQLite moves past RUSTSEC-2026-0459 (sqlx 0.9), and CI now checks advisories.
+- `url` moves to 2.5.9 (and `form_urlencoded` to 1.2.3), past RUSTSEC-2026-0592.
 
 ### Fixed
 
