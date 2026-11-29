@@ -545,7 +545,11 @@ pub fn save_host_token(dir: &Path, host: &str, pin: &str, token: &str) -> std::i
     // A fresh 0600 file renamed over the old one: writing in place kept
     // the mode of a file that already existed, however wide (audit
     // F-21), and a crash mid-write left half a record.
-    let temporary = file.with_extension(format!("tmp-{}", std::process::id()));
+    // Named by process and by call, so two saves at once, from one
+    // process or two, never share a temporary file.
+    static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temporary = file.with_extension(format!("tmp-{}-{call}", std::process::id()));
     let _ = std::fs::remove_file(&temporary);
     let written = (|| {
         use std::os::unix::fs::OpenOptionsExt;
@@ -949,6 +953,26 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0, "no temporary file is left behind");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Saves for one host at the same time each finish: they no longer
+    /// share one temporary file per process.
+    #[test]
+    fn concurrent_saves_for_one_host_all_succeed() {
+        let dir = std::env::temp_dir().join(format!("ztop-hosts-race-{}", std::process::id()));
+        let saves: Vec<_> = (0..8)
+            .map(|n| {
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    save_host_token(&dir, "host-a:7100", "SHA256:00", &format!("tok-{n}"))
+                })
+            })
+            .collect();
+        for save in saves {
+            save.join().expect("thread").expect("every save succeeds");
+        }
+        assert!(load_host_token(&dir, "host-a:7100").is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **zTop for Linux, hubs, discovery and alerts:** add a hub and every machine it watches gets a card read through it; the add-host dialog lists agents found over Bonjour; alert rules (CPU, memory, load, disk, unreachable) notify on the desktop (decision 0075). `ztop-core` gains `RemoteCollector::through_hub` and `hub_hosts`.
 - **zTop for Linux, processes:** the detail page lists the host's processes with search and sort, and sends signals from the target's own catalog, KILL behind a confirmation (decision 0067). `RemoteCollector::signal_catalog` in `ztop-core` reads `GET /v1/control`.
 - **`ztop pair`** asks this user's running agent (or, with `--hub`, hub) for a pairing code over a private socket and prints it with the TLS fingerprint; `--manage` asks for a token-management code, `--json` prints JSON. `ztop fingerprint` prints the fingerprint alone. `--no-pair-socket` turns the socket off (decision 0079).
-- `ztop connect --code -` reads the pairing code from standard input or a prompt, and `--code-file` from a file.
+- `ztop connect --code -` reads the pairing code from standard input or a prompt, and `--code-file` from a file. Either one without `--pin` is refused before any code is read.
 - `POST /v1/pair` takes `"read_only": true`, which gets a token that may only read whatever the code grants, and the answer lists the token's `rights`. The Mac app pairs its hub this way (decision 0079).
 - `collector::Background` in `ztop-core` runs a collector on its own thread; `Collector` gains `begin_sample`, `ready_sample`, `want_threads`, `want_processes_every` and `is_local`.
 - `build-apt-repo.sh --valid-days N` writes `Valid-Until` into the signed index.

@@ -163,10 +163,10 @@ enum Command {
         /// saved under the state directory for this host. `-` reads it
         /// from standard input, or asks for it on a terminal, so it
         /// never shows in the process list other users can read.
-        #[arg(long, requires = "tls", conflicts_with = "code_file")]
+        #[arg(long, requires_all = ["tls", "pin"], conflicts_with = "code_file")]
         code: Option<String>,
         /// Read the pairing code from the first line of this file.
-        #[arg(long, requires = "tls")]
+        #[arg(long, requires_all = ["tls", "pin"])]
         code_file: Option<PathBuf>,
         /// Read one sample, print a one-line summary, and exit: the
         /// non-interactive client for scripts and CI pairing checks.
@@ -663,6 +663,14 @@ mod tests {
         );
         let _ = std::fs::remove_file(&file);
         assert_eq!(pairing_code(None, None, &mut unused, false), Ok(None));
+        // A code without a pin is refused while parsing, before a
+        // typed or piped code is read and then thrown away.
+        for code in [["--code", "-"], ["--code-file", "f"]] {
+            assert!(
+                Cli::try_parse_from(["ztop", "connect", "--tls", code[0], code[1], "host-b:7100"])
+                    .is_err()
+            );
+        }
         let cli = Cli::try_parse_from([
             "ztop",
             "connect",
