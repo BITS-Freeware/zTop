@@ -569,10 +569,14 @@ async fn health() -> Json<serde_json::Value> {
     }))
 }
 
-/// The body of `POST /v1/pair`: the agent's shown code.
+/// The body of `POST /v1/pair`: the agent's shown code, and whether
+/// the client wants a token that may only read (a hub's token, paired
+/// by the app on the hub's behalf).
 #[derive(Debug, serde::Deserialize)]
 struct PairBody {
     code: String,
+    #[serde(default)]
+    read_only: bool,
 }
 
 /// `POST /v1/pair`: trade the agent's pairing code for a token. Works
@@ -589,6 +593,7 @@ async fn pair(
         &body.code,
         "ztop-agent",
         peer.and_then(|peer| peer.0.0),
+        body.read_only,
     )
 }
 
@@ -598,22 +603,26 @@ async fn pair(
 /// guessing rules hold on both doors. `service` names the server in
 /// the note printed when wrong guesses burn the code.
 pub fn pair_response(auth: &mut auth::Auth, code: &str, service: &str) -> Response {
-    pair_response_from(auth, code, service, None)
+    pair_response_from(auth, code, service, None, false)
 }
 
 /// [`pair_response`] for an attempt from `peer`, whose guesses are
-/// spaced on their own (audit F-19).
+/// spaced on their own (audit F-19). With `read_only` the token may
+/// only read, whatever the code grants. The answer names the token's
+/// rights, so a client that asked for less can see it got less.
 pub fn pair_response_from(
     auth: &mut auth::Auth,
     code: &str,
     service: &str,
     peer: Option<std::net::IpAddr>,
+    read_only: bool,
 ) -> Response {
     let had_code = auth.pending_code().is_some();
-    match auth.pair_from(code, auth::now_ms(), peer) {
-        Ok(token) => Json(serde_json::json!({
+    match auth.pair_as(code, auth::now_ms(), peer, read_only) {
+        Ok((token, rights)) => Json(serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "token": token,
+            "rights": rights,
         }))
         .into_response(),
         Err(auth::AuthError::BadCode) => {
@@ -2009,6 +2018,54 @@ mod tests {
         .await
         .expect("join");
         assert_eq!(rejected, 401, "a wrong token reads nothing");
+
+        server.abort();
+    }
+
+    /// A pairing that asks for read only gets a token that cannot
+    /// signal, from a code that would grant control, and the answer
+    /// says so.
+    #[tokio::test]
+    async fn a_read_only_pairing_over_the_wire_cannot_control() {
+        let inner = AgentState {
+            enforce_auth: true,
+            allow_control: true,
+            ..AgentState::default()
+        };
+        let code = inner
+            .auth
+            .lock()
+            .expect("auth")
+            .start_pairing(
+                "the hub".into(),
+                auth::now_ms(),
+                vec!["read".to_string(), "control".to_string()],
+            )
+            .expect("code");
+        let state = Arc::new(inner);
+        state.push(a_sample());
+        let check = Arc::clone(&state);
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move { super::serve_on(state, listener).await });
+
+        let body = format!("{{\"code\": \"{code}\", \"read_only\": true}}");
+        let (paired, pair_body) = tokio::task::spawn_blocking(move || {
+            raw_request(address, "POST", "/v1/pair", None, Some(&body))
+        })
+        .await
+        .expect("join");
+        assert_eq!(paired, 200);
+        let reply: serde_json::Value = serde_json::from_str(&pair_body).expect("pair body");
+        assert_eq!(reply["rights"], serde_json::json!(["read"]));
+        let token = reply["token"].as_str().expect("token").to_string();
+        let auth = check.auth.lock().expect("auth");
+        assert!(auth.check(&token));
+        assert!(!auth.can_control(&token), "the hub's token may only read");
+        drop(auth);
 
         server.abort();
     }

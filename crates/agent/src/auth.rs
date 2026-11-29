@@ -255,6 +255,22 @@ impl Auth {
         now_ms: u64,
         peer: Option<IpAddr>,
     ) -> Result<String, AuthError> {
+        self.pair_as(code, now_ms, peer, false)
+            .map(|(token, _)| token)
+    }
+
+    /// [`Auth::pair_from`] that can ask for less: with `read_only` the
+    /// token may only read, whatever the code would grant. A client
+    /// that pairs for someone else (the app pairing its hub) asks so,
+    /// and the hub never holds a token that could signal a process.
+    /// Gives the token and the rights it carries.
+    pub fn pair_as(
+        &mut self,
+        code: &str,
+        now_ms: u64,
+        peer: Option<IpAddr>,
+        read_only: bool,
+    ) -> Result<(String, Vec<String>), AuthError> {
         let peer = peer.map(crate::serving::peer_block);
         let spacing = GUESS_SPACING.as_millis() as u64;
         if let Some(last) = self.last_wrong_ms.get(&peer)
@@ -283,16 +299,21 @@ impl Auth {
             .map_err(|_| AuthError::Io(std::io::Error::other("no randomness for the token")))?;
         let token = hex(&bytes);
         let hash = hex(&Sha256::digest(token.as_bytes()));
+        let rights = if read_only {
+            default_rights()
+        } else {
+            pending.rights
+        };
         let record = TokenRecord {
             hash: hash.clone(),
             id: hash[..8].to_string(),
             label: pending.label,
             created_ms: now_ms,
-            rights: pending.rights,
+            rights: rights.clone(),
         };
         self.tokens.insert(hash, record);
         self.save();
-        Ok(token)
+        Ok((token, rights))
     }
 
     /// The pending pairing code, if one is live. Read-only: the person
@@ -495,6 +516,38 @@ mod tests {
         ));
         let later = NOW + GUESS_SPACING.as_millis() as u64;
         assert!(auth.pair(&code, later).is_ok());
+    }
+
+    /// A client pairing on someone else's behalf (the app pairing its
+    /// hub) asks for read only, and gets read only even from a code
+    /// that grants control and management.
+    #[test]
+    fn a_read_only_pairing_drops_the_code_s_other_rights() {
+        let mut auth = Auth::in_memory();
+        let wide = vec![
+            "read".to_string(),
+            "control".to_string(),
+            RIGHT_MANAGE.to_string(),
+        ];
+        let code = auth
+            .start_pairing("app".into(), NOW, wide.clone())
+            .expect("code");
+        let (token, rights) = auth
+            .pair_as(&code, NOW, None, true)
+            .expect("the code pairs");
+        assert_eq!(rights, vec!["read".to_string()]);
+        assert!(auth.check(&token));
+        assert!(!auth.can_control(&token));
+        assert!(!auth.can_manage(&token));
+
+        let code = auth
+            .start_pairing("app".into(), NOW, wide.clone())
+            .expect("code");
+        let (token, rights) = auth
+            .pair_as(&code, NOW, None, false)
+            .expect("the code pairs");
+        assert_eq!(rights, wide, "without the ask, the code's rights stand");
+        assert!(auth.can_control(&token));
     }
 
     /// Regression (audit F-19): the spacing was global, so a stranger

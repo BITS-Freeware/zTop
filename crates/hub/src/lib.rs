@@ -563,10 +563,13 @@ async fn health() -> Json<serde_json::Value> {
     }))
 }
 
-/// The body of `POST /v1/pair`: the hub's shown code.
+/// The body of `POST /v1/pair`: the hub's shown code, and whether the
+/// client wants a token that may only read.
 #[derive(Debug, Deserialize)]
 struct PairBody {
     code: String,
+    #[serde(default)]
+    read_only: bool,
 }
 
 /// `POST /v1/pair`: trade the hub's pairing code for a hub token.
@@ -582,6 +585,7 @@ async fn pair(
         &body.code,
         "ztop-hub",
         peer.and_then(|peer| peer.0.0),
+        body.read_only,
     )
 }
 

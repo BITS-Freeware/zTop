@@ -56,6 +56,11 @@ a service.
   the command line is visible in the process list while `connect` runs,
   and `connect` now says so.
 - A saved token is sent only under the pin it was saved with.
+- `POST /v1/pair` takes `"read_only": true`: the token may then only
+  read, whatever the code would grant, and the answer lists the
+  token's `rights`. A client that pairs on another's behalf asks for
+  this; the Mac app pairs its hub with each agent that way, so the hub
+  never holds the app's own tokens or any that could signal a process.
 - Host token files, and the desktop app's token files, are written to
   a new 0600 file and renamed into place, so a file that existed with a
   wider mode does not keep it. Name lookups run inside the connect
