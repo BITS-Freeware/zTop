@@ -66,17 +66,24 @@ jobs:
         run: scripts/measure-agent.sh 30
       - name: Pair a test client with the installed agent
         run: |
-          ztop agent --tls --pair --no-advertise --port 7103 >agent.log 2>&1 &
+          # The way a person pairs: a running agent, a code from
+          # `ztop pair`, and the code on standard input.
+          ztop agent --tls --no-advertise --port 7103 >agent.log 2>&1 &
           pid=$!
-          sleep 6
-          code="$(sed -n 's/^Pairing code: \([A-Za-z0-9]*\).*/\1/p' agent.log | head -1)"
-          pin="$(sed -n 's/^TLS fingerprint: \(SHA256:[0-9a-f]*\)$/\1/p' agent.log | head -1)"
+          offer=""
+          for _ in $(seq 1 30); do
+            sleep 0.5
+            offer="$(ztop pair 2>&1)" && break
+          done
+          code="$(printf '%s\n' "$offer" | sed -n 's/^Pairing code: \([A-Za-z0-9]*\) (valid.*/\1/p')"
+          pin="$(printf '%s\n' "$offer" | sed -n 's/^TLS fingerprint: \(SHA256:[0-9a-f]*\)$/\1/p')"
           if [ -z "$code" ] || [ -z "$pin" ]; then
-            echo "the agent never printed a pairing code and fingerprint:" >&2
+            echo "ztop pair gave no code and fingerprint:" >&2
+            printf '%s\n' "$offer" >&2
             cat agent.log >&2
             exit 1
           fi
-          ztop connect --tls --pin "$pin" --code "$code" --once 127.0.0.1:7103
+          printf '%s\n' "$code" | ztop connect --tls --pin "$pin" --code - --once 127.0.0.1:7103
           kill "$pid"
           wait "$pid" 2>/dev/null || true
       - name: Remove it
