@@ -206,21 +206,22 @@ pub fn parse_proc_meminfo(text: &str) -> Option<ProcMem> {
         let Ok(kib) = number.parse::<u64>() else {
             continue;
         };
+        let bytes = kib.saturating_mul(1024);
         match key.trim() {
             "MemTotal" => {
-                mem.total = kib * 1024;
+                mem.total = bytes;
                 seen_total = true;
             }
             "MemAvailable" => {
-                mem.available = kib * 1024;
+                mem.available = bytes;
                 seen_available = true;
             }
-            "MemFree" => mem.free = Some(kib * 1024),
-            "Buffers" => mem.buffers = Some(kib * 1024),
-            "Shmem" => mem.shared = Some(kib * 1024),
-            "Cached" => mem.cache = Some(kib * 1024),
-            "SwapTotal" => mem.swap_total = kib * 1024,
-            "SwapFree" => mem.swap_free = kib * 1024,
+            "MemFree" => mem.free = Some(bytes),
+            "Buffers" => mem.buffers = Some(bytes),
+            "Shmem" => mem.shared = Some(bytes),
+            "Cached" => mem.cache = Some(bytes),
+            "SwapTotal" => mem.swap_total = bytes,
+            "SwapFree" => mem.swap_free = bytes,
             _ => {}
         }
     }
@@ -472,8 +473,8 @@ pub fn parse_proc_diskstats(
         let mount = mounts.get(name).cloned().unwrap_or_default();
         disks.push(Disk {
             name: name.to_string(),
-            read_bytes: counters[2] * 512,
-            write_bytes: counters[6] * 512,
+            read_bytes: counters[2].saturating_mul(512),
+            write_bytes: counters[6].saturating_mul(512),
             mount,
             total_bytes: 0,
             used_bytes: 0,
@@ -561,13 +562,20 @@ fn kib_bytes(value: &str) -> u64 {
         .split_whitespace()
         .next()
         .and_then(|number| number.parse::<u64>().ok())
-        .map(|kib| kib * 1024)
+        .map(|kib| kib.saturating_mul(1024))
         .unwrap_or(0)
 }
+
+/// The `stat` flags bit the kernel sets on its own threads
+/// (`PF_KTHREAD`, `include/linux/sched.h`).
+const PF_KTHREAD: u64 = 0x0020_0000;
 
 /// Parsed fields from one process's `stat` file.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PidStat {
+    /// The kernel's per-task flags (`stat` field 9); [`PF_KTHREAD`]
+    /// marks a kernel thread.
+    pub(crate) flags: u64,
     // Read only by the live collector's CPU-percentage deltas, which do
     // not compile on non-Linux hosts.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -597,7 +605,9 @@ fn parse_pid_stat(text: &str) -> Option<PidStat> {
         return None;
     }
     let mut fields = text[close + 1..].split_whitespace();
-    let utime_jiffies: u64 = fields.nth(11)?.parse().ok()?;
+    // Field 3 (`state`) is the first after the command; `flags` is 9.
+    let flags: u64 = fields.nth(6)?.parse().ok()?;
+    let utime_jiffies: u64 = fields.nth(4)?.parse().ok()?;
     let stime_jiffies: u64 = fields.next()?.parse().ok()?;
     // Fields 16 and 17 (`cutime`, `cstime`) are skipped.
     let _cutime: i64 = fields.next()?.parse().ok()?;
@@ -613,6 +623,7 @@ fn parse_pid_stat(text: &str) -> Option<PidStat> {
     }
     let processor: u32 = fields.next()?.parse().ok()?;
     Some(PidStat {
+        flags,
         utime_jiffies,
         stime_jiffies,
         priority,
@@ -622,15 +633,15 @@ fn parse_pid_stat(text: &str) -> Option<PidStat> {
     })
 }
 
+/// The page size of the hosts the fixtures were recorded on, which
+/// replay assumes (decision 0014). The live collector asks the kernel.
+const RECORDED_PAGE_SIZE: u64 = 4096;
+
 /// Shared memory bytes from one process's `statm` file: the third field
-/// (shared pages) times the page size.
-///
-/// The page size is the 4 KiB that every recorded Linux host and CI
-/// runner uses; kernels with larger pages would report a proportionally
-/// larger shared footprint as smaller. Decision 0014 records this.
-fn parse_pid_statm(text: &str) -> Option<u64> {
+/// (shared pages) times `page_size`.
+fn parse_pid_statm(text: &str, page_size: u64) -> Option<u64> {
     let shared_pages: u64 = text.split_whitespace().nth(2)?.parse().ok()?;
-    Some(shared_pages * 4096)
+    Some(shared_pages.saturating_mul(page_size))
 }
 
 /// The full command line from one process's `cmdline` file: the
@@ -850,6 +861,39 @@ pub(crate) fn detect_container(text: &str) -> Option<Container> {
     None
 }
 
+/// Nanoseconds per jiffy at the ABI's fixed `USER_HZ` of 100.
+const NANOS_PER_JIFFY: u64 = 10_000_000;
+
+/// Whether `pid` is a kernel thread: its `stat` flags carry
+/// [`PF_KTHREAD`]. Without a readable `stat`, kthreadd (pid 2) and its
+/// children are. Before this (audit F-24) every process with parent 0
+/// counted, which is also pid 1 and the first process of every
+/// container. Thread rows are never kernel threads here; the threads
+/// toggle filters them.
+fn is_kernel_thread(pid: u32, data: &PidData) -> bool {
+    if data.is_thread {
+        return false;
+    }
+    match &data.stat {
+        Some(stat) => stat.flags & PF_KTHREAD != 0,
+        None => {
+            pid == 2
+                || data
+                    .status
+                    .as_ref()
+                    .and_then(|status| status.parent)
+                    .is_some_and(|parent| parent == 2)
+        }
+    }
+}
+
+/// Whether a pid's entry can make a row: one with neither a `status`
+/// nor a `comm` has no name, which is what a process that exited
+/// during the scan leaves behind.
+fn has_row(data: &PidData) -> bool {
+    data.status.is_some() || data.comm.is_some()
+}
+
 /// Builds one [`Process`] row.
 ///
 /// The user is the numeric uid; the name falls back from `status` to
@@ -888,15 +932,13 @@ fn process_row(
         0.0
     };
     let start_time_secs = match (btime, data.stat.as_ref()) {
-        (Some(boot), Some(stat)) => Some(boot + stat.start_jiffies / (USER_HZ as u64)),
+        (Some(boot), Some(stat)) => {
+            Some(boot.saturating_add(stat.start_jiffies / (USER_HZ as u64)))
+        }
         _ => None,
     };
     let parent = status.and_then(|status| status.parent);
-    // Kernel threads are the set the `kernel_threads` metric counts:
-    // processes whose parent is 0 (orphaned, including pid 1) or 2
-    // (kthreadd's children). Thread rows are filtered by the threads
-    // toggle, not by this flag.
-    let kernel_thread = !data.is_thread && matches!(parent, Some(0) | Some(2));
+    let kernel_thread = is_kernel_thread(pid, data);
     Process {
         pid,
         parent: if data.is_thread {
@@ -916,7 +958,13 @@ fn process_row(
         nice: data.stat.as_ref().map(|stat| stat.nice),
         shared_bytes: data.statm,
         total_time_ns: data.stat.as_ref().map(|stat| {
-            (stat.utime_jiffies + stat.stime_jiffies) * 1_000_000_000 / (USER_HZ as u64)
+            // One jiffy is 10 ms (USER_HZ 100): multiplying straight to
+            // nanoseconds, saturating, instead of by 10^9 and then
+            // dividing, which overflowed past about 5.85 CPU-years
+            // (audit F-23).
+            stat.utime_jiffies
+                .saturating_add(stat.stime_jiffies)
+                .saturating_mul(NANOS_PER_JIFFY)
         }),
         start_time_secs,
         processor: data.stat.as_ref().map(|stat| stat.processor),
@@ -944,7 +992,7 @@ fn process_table(
 ) -> Vec<Process> {
     let mut rows = Vec::new();
     for (pid, data) in pids {
-        if data.status.is_none() && data.comm.is_none() {
+        if !has_row(data) {
             continue;
         }
         rows.push(process_row(*pid, data, total_mem_bytes, 0.0, btime));
@@ -1268,7 +1316,7 @@ pub fn sample_from_fixture(dir: &Path) -> Result<Sample, FixtureSampleError> {
                 "comm" => data.comm = Some(text),
                 "cmdline" => data.command = parse_pid_cmdline(&text),
                 "io" => data.io = parse_pid_io(&text),
-                "statm" => data.statm = parse_pid_statm(&text),
+                "statm" => data.statm = parse_pid_statm(&text, RECORDED_PAGE_SIZE),
                 "cgroup" => data.cgroup = detect_container(&text),
                 _ => {}
             }
@@ -1346,17 +1394,8 @@ pub fn sample_from_fixture(dir: &Path) -> Result<Sample, FixtureSampleError> {
             None => Metric::unavailable(Unit::Count),
         },
         kernel_threads: Metric::available(
-            pids.values()
-                .filter(|data| {
-                    // Thread entries are not kernel threads: their
-                    // parent is the thread group's own parent.
-                    !data.is_thread
-                        && data
-                            .status
-                            .as_ref()
-                            .and_then(|status| status.parent)
-                            .is_some_and(|parent| parent == 0 || parent == 2)
-                })
+            pids.iter()
+                .filter(|(pid, data)| has_row(data) && is_kernel_thread(**pid, data))
                 .count() as f64,
             Unit::Count,
         ),
@@ -1390,16 +1429,16 @@ mod live {
     use std::collections::{BTreeMap, HashMap};
     use std::fs;
     use std::path::Path;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     use super::{
         CpuTimes, PidData, PidIo, PidStat, USER_HZ, counter_rate, detect_container, disk_usage,
-        hwmon_file_is_read, io_rates, live_core_percents, live_device_name, memory_from,
-        parse_cpuinfo_frequencies, parse_hwmon, parse_pid_cmdline, parse_pid_io, parse_pid_stat,
-        parse_pid_statm, parse_pid_status, parse_power_supply, parse_pressure,
-        parse_proc_diskstats, parse_proc_loadavg, parse_proc_loadavg_entities, parse_proc_meminfo,
-        parse_proc_mounts_with, parse_proc_net_dev, parse_proc_stat, parse_proc_uptime,
-        power_supply_file_is_read, process_row, system_text,
+        has_row, hwmon_file_is_read, io_rates, is_kernel_thread, live_core_percents,
+        live_device_name, memory_from, parse_cpuinfo_frequencies, parse_hwmon, parse_pid_cmdline,
+        parse_pid_io, parse_pid_stat, parse_pid_statm, parse_pid_status, parse_power_supply,
+        parse_pressure, parse_proc_diskstats, parse_proc_loadavg, parse_proc_loadavg_entities,
+        parse_proc_meminfo, parse_proc_mounts_with, parse_proc_net_dev, parse_proc_stat,
+        parse_proc_uptime, power_supply_file_is_read, process_row, system_text,
     };
     use crate::collector::{CollectError, Collector};
     use crate::model::{
@@ -1408,20 +1447,106 @@ mod live {
 
     /// Reads `/proc` and `/sys` on the running Linux host.
     ///
-    /// Process CPU percentages are measured between samples: the first
-    /// sample reports 0.0 for every process, later samples the share of
-    /// wall time since the previous one, like `htop`.
-    #[derive(Debug, Default)]
+    /// Process CPU percentages are measured between process scans: the
+    /// first sample reports 0.0 for every process, later samples the
+    /// share of wall time since the previous scan, like `htop`.
+    #[derive(Debug)]
     pub struct LinuxCollector {
         prev: Option<Prev>,
+        /// The last process scan, for rates and for repeating the list
+        /// between scans.
+        scan: Option<Scan>,
+        /// Read every task as a thread row; see `want_threads`.
+        threads: bool,
+        /// How old the last scan may be before a sample scans again.
+        process_every: Duration,
+        /// User names by uid, resolved once each.
+        users: HashMap<u64, String>,
+        /// The kernel's page size, for `statm`.
+        page_size: u64,
+    }
+
+    impl Default for LinuxCollector {
+        fn default() -> Self {
+            Self {
+                prev: None,
+                scan: None,
+                threads: true,
+                process_every: Duration::ZERO,
+                users: HashMap::new(),
+                page_size: page_size(),
+            }
+        }
+    }
+
+    /// The kernel's page size: 4 KiB on most hosts, 16 KiB or 64 KiB on
+    /// some arm64 kernels (audit F-26).
+    fn page_size() -> u64 {
+        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if size > 0 { size as u64 } else { 4096 }
+    }
+
+    /// One process scan: when it ran, its rows, and the per-pid
+    /// counters the next scan's rates start from.
+    #[derive(Debug, Clone)]
+    struct Scan {
+        at: Instant,
+        /// Whether this scan read thread rows.
+        threads: bool,
+        rows: Vec<Process>,
+        kernel_threads: usize,
+        pids: HashMap<u32, PidStat>,
+        ios: HashMap<u32, PidIo>,
+    }
+
+    /// The name of `uid` from the password database, or the number
+    /// when it has none (a container's user, or no NSS).
+    fn user_name(uid: u64) -> String {
+        let Ok(id) = libc::uid_t::try_from(uid) else {
+            return uid.to_string();
+        };
+        let mut buffer = vec![0u8; 4096];
+        loop {
+            let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+            let mut found: *mut libc::passwd = std::ptr::null_mut();
+            let rc = unsafe {
+                libc::getpwuid_r(
+                    id,
+                    &mut entry,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    &mut found,
+                )
+            };
+            if rc == libc::ERANGE && buffer.len() < 1 << 20 {
+                buffer.resize(buffer.len() * 4, 0);
+                continue;
+            }
+            if rc != 0 || found.is_null() || entry.pw_name.is_null() {
+                return uid.to_string();
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) };
+            return match name.to_str() {
+                Ok(name) if !name.is_empty() => name.to_string(),
+                _ => uid.to_string(),
+            };
+        }
+    }
+
+    /// One per-process file as text: read as bytes and converted
+    /// lossily, so a name with invalid UTF-8 (which `stat`, `status`
+    /// and `comm` all carry) no longer fails every read and hides the
+    /// process's owner, state and usage (audit F-04).
+    fn read_lossy(path: &Path) -> Option<String> {
+        fs::read(path)
+            .ok()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
     }
 
     /// State from the previous sample needed for rates.
     #[derive(Debug, Clone)]
     struct Prev {
         at: Instant,
-        pids: HashMap<u32, PidStat>,
-        ios: HashMap<u32, PidIo>,
         cores: Vec<CpuTimes>,
         /// Core numbers offline in the previous sample.
         offline: Vec<usize>,
@@ -1431,7 +1556,160 @@ mod live {
         net: HashMap<String, (u64, u64)>,
     }
 
+    impl LinuxCollector {
+        /// Whether the last scan may stand in for a new one at `now`:
+        /// it read what is wanted now and is younger than the interval
+        /// asked for.
+        fn scan_is_fresh(&self, now: Instant) -> bool {
+            self.scan.as_ref().is_some_and(|scan| {
+                scan.threads == self.threads
+                    && !self.process_every.is_zero()
+                    && now.duration_since(scan.at) < self.process_every
+            })
+        }
+
+        /// Read every process (and, with `threads`, every task) on this
+        /// host into rows, with CPU and I/O rates since the previous
+        /// scan.
+        fn scan_processes(
+            &mut self,
+            root: &Path,
+            now: Instant,
+            total_mem_bytes: u64,
+            btime: Option<u64>,
+        ) -> Result<Scan, CollectError> {
+            let mut pids: BTreeMap<u32, PidData> = BTreeMap::new();
+            for entry in fs::read_dir(root)? {
+                let entry = entry?;
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else {
+                    continue;
+                };
+                if !name.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(pid) = name.parse::<u32>() else {
+                    continue;
+                };
+                let base = entry.path();
+                let data = pids.entry(pid).or_default();
+                data.stat = read_lossy(&base.join("stat")).and_then(|text| parse_pid_stat(&text));
+                data.status = read_lossy(&base.join("status")).map(|text| parse_pid_status(&text));
+                data.comm = read_lossy(&base.join("comm"));
+                // The full command line; argv may hold any bytes, so a
+                // non-UTF-8 argument reads lossily instead of losing the
+                // whole line.
+                data.command =
+                    read_lossy(&base.join("cmdline")).and_then(|text| parse_pid_cmdline(&text));
+                data.io = read_lossy(&base.join("io")).and_then(|text| parse_pid_io(&text));
+                data.statm = read_lossy(&base.join("statm"))
+                    .and_then(|text| parse_pid_statm(&text, self.page_size));
+                // Container membership: tasks of a process share its
+                // cgroup, so the group's value is cloned here (before
+                // the task loop re-borrows the map) and copied onto the
+                // thread rows below rather than re-read per task.
+                data.cgroup =
+                    read_lossy(&base.join("cgroup")).and_then(|text| detect_container(&text));
+                if !self.threads {
+                    continue;
+                }
+                let group_container = data.cgroup.clone();
+                // Thread rows: every numeric task below the process
+                // except the leader (the process's own row) becomes a
+                // row of its own, keyed by tid; the group travels in
+                // `tgid` because a task's `PPid` is the process's
+                // parent, not the group.
+                for task in read_dir_names(&base.join("task")) {
+                    let Ok(tid) = task.parse::<u32>() else {
+                        continue;
+                    };
+                    if tid == pid {
+                        continue;
+                    }
+                    let task_base = base.join("task").join(&task);
+                    let thread = pids.entry(tid).or_default();
+                    thread.is_thread = true;
+                    thread.tgid = Some(pid);
+                    thread.cgroup = group_container.clone();
+                    thread.stat =
+                        read_lossy(&task_base.join("stat")).and_then(|text| parse_pid_stat(&text));
+                    thread.status =
+                        read_lossy(&task_base.join("status")).map(|text| parse_pid_status(&text));
+                    thread.comm = read_lossy(&task_base.join("comm"));
+                }
+            }
+
+            let previous = self.scan.as_ref();
+            let secs = previous.map(|scan| now.duration_since(scan.at).as_secs_f64());
+            let mut rows: Vec<Process> = Vec::new();
+            let mut kernel_threads = 0;
+            for (pid, data) in &pids {
+                // A process that exited during the scan leaves an entry
+                // with nothing readable: no row for it (audit F-25).
+                if !has_row(data) {
+                    continue;
+                }
+                let cpu_percent = match (previous, data.stat.as_ref(), secs) {
+                    (Some(previous), Some(current), Some(secs)) if secs > 0.0 => {
+                        let ticks = match previous.pids.get(pid) {
+                            Some(old) => current
+                                .utime_jiffies
+                                .saturating_sub(old.utime_jiffies)
+                                .saturating_add(
+                                    current.stime_jiffies.saturating_sub(old.stime_jiffies),
+                                ),
+                            None => 0,
+                        };
+                        ticks as f64 / USER_HZ / secs * 100.0
+                    }
+                    _ => 0.0,
+                };
+                let mut row = process_row(*pid, data, total_mem_bytes, cpu_percent, btime);
+                if let Some(uid) = data.status.as_ref().and_then(|status| status.uid) {
+                    row.user = self
+                        .users
+                        .entry(uid)
+                        .or_insert_with(|| user_name(uid))
+                        .clone();
+                }
+                let (read_rate, write_rate) = io_rates(
+                    data.io,
+                    previous.and_then(|scan| scan.ios.get(pid)).copied(),
+                    secs,
+                );
+                row.io.read_rate = read_rate;
+                row.io.write_rate = write_rate;
+                if is_kernel_thread(*pid, data) {
+                    kernel_threads += 1;
+                }
+                rows.push(row);
+            }
+            Ok(Scan {
+                at: now,
+                threads: self.threads,
+                rows,
+                kernel_threads,
+                pids: pids
+                    .iter()
+                    .filter_map(|(pid, data)| data.stat.as_ref().map(|stat| (*pid, *stat)))
+                    .collect(),
+                ios: pids
+                    .iter()
+                    .filter_map(|(pid, data)| data.io.map(|io| (*pid, io)))
+                    .collect(),
+            })
+        }
+    }
+
     impl Collector for LinuxCollector {
+        fn want_threads(&mut self, wanted: bool) {
+            self.threads = wanted;
+        }
+
+        fn want_processes_every(&mut self, interval: Duration) {
+            self.process_every = interval;
+        }
+
         fn sample(&mut self) -> Result<Sample, CollectError> {
             let now = Instant::now();
             let timestamp_ms = SystemTime::now()
@@ -1498,75 +1776,6 @@ mod live {
             // hides the meters rather than showing a half picture.
             let pressure = read_pressure();
 
-            let mut pids: BTreeMap<u32, PidData> = BTreeMap::new();
-            for entry in fs::read_dir("/proc")? {
-                let entry = entry?;
-                let file_name = entry.file_name();
-                let Some(name) = file_name.to_str() else {
-                    continue;
-                };
-                if !name.bytes().all(|b| b.is_ascii_digit()) {
-                    continue;
-                }
-                let Ok(pid) = name.parse::<u32>() else {
-                    continue;
-                };
-                let base = entry.path();
-                let data = pids.entry(pid).or_default();
-                data.stat = fs::read_to_string(base.join("stat"))
-                    .ok()
-                    .and_then(|text| parse_pid_stat(&text));
-                data.status = fs::read_to_string(base.join("status"))
-                    .ok()
-                    .map(|text| parse_pid_status(&text));
-                data.comm = fs::read_to_string(base.join("comm")).ok();
-                // The full command line; argv may hold any bytes, so a
-                // non-UTF-8 argument reads lossily instead of losing the
-                // whole line.
-                data.command = fs::read(base.join("cmdline"))
-                    .ok()
-                    .and_then(|bytes| parse_pid_cmdline(&String::from_utf8_lossy(&bytes)));
-                data.io = fs::read_to_string(base.join("io"))
-                    .ok()
-                    .and_then(|text| parse_pid_io(&text));
-                data.statm = fs::read_to_string(base.join("statm"))
-                    .ok()
-                    .and_then(|text| parse_pid_statm(&text));
-                // Container membership: tasks of a process share its
-                // cgroup, so the group's value is cloned here (before
-                // the task loop re-borrows the map) and copied onto the
-                // thread rows below rather than re-read per task.
-                data.cgroup = fs::read_to_string(base.join("cgroup"))
-                    .ok()
-                    .and_then(|text| detect_container(&text));
-                let group_container = data.cgroup.clone();
-                // Thread rows: every numeric task below the process
-                // except the leader (the process's own row) becomes a
-                // row of its own, keyed by tid; the group travels in
-                // `tgid` because a task's `PPid` is the process's
-                // parent, not the group.
-                for task in read_dir_names(&base.join("task")) {
-                    let Ok(tid) = task.parse::<u32>() else {
-                        continue;
-                    };
-                    if tid == pid {
-                        continue;
-                    }
-                    let task_base = base.join("task").join(&task);
-                    let thread = pids.entry(tid).or_default();
-                    thread.is_thread = true;
-                    thread.tgid = Some(pid);
-                    thread.cgroup = group_container.clone();
-                    thread.stat = fs::read_to_string(task_base.join("stat"))
-                        .ok()
-                        .and_then(|text| parse_pid_stat(&text));
-                    thread.status = fs::read_to_string(task_base.join("status"))
-                        .ok()
-                        .map(|text| parse_pid_status(&text));
-                    thread.comm = fs::read_to_string(task_base.join("comm")).ok();
-                }
-            }
-
             let mut temps: Vec<TempSensor> = Vec::new();
             let mut fans: Vec<Fan> = Vec::new();
             for hwmon in read_dir_names(Path::new("/sys/class/hwmon")) {
@@ -1587,8 +1796,6 @@ mod live {
                 .next();
 
             let prev = self.prev.as_ref();
-            let prev_pids = prev.map(|prev| &prev.pids);
-            let prev_ios = prev.map(|prev| &prev.ios);
 
             // Disk usage comes from `statvfs`, only on the live path: the
             // fixture replay path keeps the parser pure so recorded samples
@@ -1621,42 +1828,19 @@ mod live {
                     counter_rate(iface.tx_bytes, previous.map(|(_, tx)| *tx), interval_secs);
             }
 
-            let total_mem_bytes = meminfo.total;
-            let mut processes: Vec<Process> = Vec::new();
-            for (pid, data) in &pids {
-                let cpu_percent = match (prev_pids, data.stat.as_ref(), interval_secs) {
-                    (Some(prev), Some(current), Some(secs)) if secs > 0.0 => {
-                        let ticks = match prev.get(pid) {
-                            Some(old) => {
-                                current.utime_jiffies.saturating_sub(old.utime_jiffies)
-                                    + current.stime_jiffies.saturating_sub(old.stime_jiffies)
-                            }
-                            None => 0,
-                        };
-                        ticks as f64 / USER_HZ / secs * 100.0
-                    }
-                    _ => 0.0,
-                };
-                let mut row = process_row(*pid, data, total_mem_bytes, cpu_percent, stat.btime);
-                let (read_rate, write_rate) = io_rates(
-                    data.io,
-                    prev_ios.and_then(|ios| ios.get(pid)).copied(),
-                    interval_secs,
-                );
-                row.io.read_rate = read_rate;
-                row.io.write_rate = write_rate;
-                processes.push(row);
+            // The process list: scanned afresh unless the last scan is
+            // younger than the interval asked for, in which case its
+            // rows are repeated (audit F-28).
+            if !self.scan_is_fresh(now) {
+                let scan =
+                    self.scan_processes(Path::new("/proc"), now, meminfo.total, stat.btime)?;
+                self.scan = Some(scan);
             }
+            let scan = self.scan.as_ref().expect("scanned above");
+            let processes = scan.rows.clone();
+            let kernel_threads = scan.kernel_threads;
             self.prev = Some(Prev {
                 at: now,
-                pids: pids
-                    .iter()
-                    .filter_map(|(pid, data)| data.stat.as_ref().map(|stat| (*pid, *stat)))
-                    .collect(),
-                ios: pids
-                    .iter()
-                    .filter_map(|(pid, data)| data.io.map(|io| (*pid, io)))
-                    .collect(),
                 cores: stat.cores.clone(),
                 offline: stat.offline.clone(),
                 disks: disks
@@ -1691,21 +1875,7 @@ mod live {
                     Some((_, total)) => Metric::available(total as f64, Unit::Count),
                     None => Metric::unavailable(Unit::Count),
                 },
-                kernel_threads: Metric::available(
-                    pids.values()
-                        .filter(|data| {
-                            // Thread entries are not kernel threads:
-                            // their parent is the group's own parent.
-                            !data.is_thread
-                                && data
-                                    .status
-                                    .as_ref()
-                                    .and_then(|status| status.parent)
-                                    .is_some_and(|parent| parent == 0 || parent == 2)
-                        })
-                        .count() as f64,
-                    Unit::Count,
-                ),
+                kernel_threads: Metric::available(kernel_threads as f64, Unit::Count),
                 processes,
                 disks,
                 net,
@@ -1770,11 +1940,269 @@ mod live {
         pairs.sort();
         pairs
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::os::unix::ffi::OsStrExt;
+
+        /// A fake `/proc` with the given files, `(relative path, bytes)`.
+        fn fake_proc(name: &str, files: &[(&str, &[u8])]) -> std::path::PathBuf {
+            let root =
+                std::env::temp_dir().join(format!("ztop-fake-proc-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            for (path, bytes) in files {
+                let path = root.join(std::ffi::OsStr::from_bytes(path.as_bytes()));
+                fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+                fs::write(&path, bytes).expect("write");
+            }
+            root
+        }
+
+        /// `stat` with the given command bytes, flags and CPU jiffies.
+        fn stat_line(pid: u32, comm: &[u8], flags: u64, utime: u64, stime: u64) -> Vec<u8> {
+            let mut line = format!("{pid} (").into_bytes();
+            line.extend_from_slice(comm);
+            line.extend_from_slice(
+                format!(
+                    ") R 1 {pid} {pid} 0 -1 {flags} 0 0 0 0 {utime} {stime} 0 0 20 0 1 0 100 \
+                     4096000 125 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n"
+                )
+                .as_bytes(),
+            );
+            line
+        }
+
+        fn status_text(name: &[u8], uid: u32) -> Vec<u8> {
+            let mut text = b"Name:\t".to_vec();
+            text.extend_from_slice(name);
+            text.extend_from_slice(
+                format!(
+                    "\nState:\tR (running)\nPPid:\t1\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
+                     VmSize:\t    1000 kB\nVmRSS:\t     500 kB\nThreads:\t2\n"
+                )
+                .as_bytes(),
+            );
+            text
+        }
+
+        fn scan(collector: &mut LinuxCollector, root: &Path) -> Vec<Process> {
+            collector
+                .scan_processes(root, Instant::now(), 1 << 30, Some(1_000_000))
+                .expect("scan")
+                .rows
+        }
+
+        /// Regression (audit F-04): `stat`, `status` and `comm` were read
+        /// as UTF-8, and all three carry the process name, so a name of
+        /// invalid bytes failed every read: the process showed as
+        /// `pid-N`, user `?`, state `?`, no CPU, no memory, no parent.
+        #[test]
+        fn a_name_with_invalid_utf8_keeps_its_owner_state_and_usage() {
+            let name: &[u8] = b"\xff\xfehid";
+            let root = fake_proc(
+                "utf8",
+                &[
+                    ("4242/stat", &stat_line(4242, name, 0x0040_0100, 150, 50)),
+                    ("4242/status", &status_text(name, 4_000_000)),
+                    ("4242/comm", &[name, b"\n"].concat()),
+                    ("4242/cmdline", b"./\xff\xfehid\0--quiet\0"),
+                ],
+            );
+            let rows = scan(&mut LinuxCollector::default(), &root);
+            let _ = fs::remove_dir_all(&root);
+            let row = rows.iter().find(|row| row.pid == 4242).expect("listed");
+            assert!(row.name.ends_with("hid"), "{}", row.name);
+            assert_eq!(row.state, "R");
+            // A uid no password entry names stays a number.
+            assert_eq!(row.user, "4000000");
+            assert_eq!(row.parent, Some(1));
+            assert_eq!(row.resident_bytes, 500 * 1024);
+            assert_eq!(row.total_time_ns, Some(200 * 10_000_000));
+            assert_eq!(
+                row.command.as_deref(),
+                Some("./\u{fffd}\u{fffd}hid --quiet")
+            );
+        }
+
+        /// Regression (audit F-25): a process that exited during the
+        /// scan, its directory listed but nothing in it readable, left a
+        /// ghost row in the live list.
+        #[test]
+        fn a_process_that_exits_mid_scan_leaves_no_row() {
+            let root = fake_proc(
+                "ghost",
+                &[
+                    ("4300/stat", &stat_line(4300, b"alive", 0, 1, 1)),
+                    ("4300/status", &status_text(b"alive", 0)),
+                    ("4301/.gone", b""),
+                ],
+            );
+            let rows = scan(&mut LinuxCollector::default(), &root);
+            let _ = fs::remove_dir_all(&root);
+            assert_eq!(rows.iter().map(|row| row.pid).collect::<Vec<_>>(), [4300]);
+        }
+
+        /// Thread rows are read only while they are wanted (audit F-03,
+        /// F-28).
+        #[test]
+        fn thread_rows_are_read_only_while_wanted() {
+            let root = fake_proc(
+                "threads",
+                &[
+                    ("4400/stat", &stat_line(4400, b"app", 0, 1, 1)),
+                    ("4400/status", &status_text(b"app", 0)),
+                    ("4400/task/4400/stat", &stat_line(4400, b"app", 0, 1, 1)),
+                    ("4400/task/4401/stat", &stat_line(4401, b"worker", 0, 1, 1)),
+                    ("4400/task/4401/status", &status_text(b"worker", 0)),
+                ],
+            );
+            let mut collector = LinuxCollector::default();
+            let with = scan(&mut collector, &root);
+            collector.want_threads(false);
+            let without = scan(&mut collector, &root);
+            let _ = fs::remove_dir_all(&root);
+            assert_eq!(with.len(), 2);
+            assert!(with.iter().any(|row| row.pid == 4401 && row.is_thread));
+            assert_eq!(
+                without.iter().map(|row| row.pid).collect::<Vec<_>>(),
+                [4400]
+            );
+        }
+
+        /// The kernel names its own threads by a flag, so pid 1 and a
+        /// container's first process (parent 0) are not counted as
+        /// kernel threads (audit F-24).
+        #[test]
+        fn kernel_threads_are_found_by_their_flag() {
+            let root = fake_proc(
+                "kthreads",
+                &[
+                    ("1/stat", &stat_line(1, b"init", 0x0040_0100, 1, 1)),
+                    ("1/status", &status_text(b"init", 0)),
+                    ("2/stat", &stat_line(2, b"kthreadd", 0x0020_8040, 0, 0)),
+                    ("2/status", &status_text(b"kthreadd", 0)),
+                    ("9/stat", &stat_line(9, b"kworker/0:1", 0x0420_8060, 0, 0)),
+                    ("9/status", &status_text(b"kworker/0:1", 0)),
+                ],
+            );
+            let mut collector = LinuxCollector::default();
+            let scanned = collector
+                .scan_processes(&root, Instant::now(), 1 << 30, None)
+                .expect("scan");
+            let _ = fs::remove_dir_all(&root);
+            let kernel: Vec<u32> = scanned
+                .rows
+                .iter()
+                .filter(|row| row.kernel_thread)
+                .map(|row| row.pid)
+                .collect();
+            assert_eq!(kernel, [2, 9]);
+            assert_eq!(scanned.kernel_threads, 2);
+        }
+
+        /// While nobody reads the list the agent asks for it every few
+        /// seconds; in between, the last scan stands in (audit F-28).
+        #[test]
+        fn a_young_scan_stands_in_only_when_allowed() {
+            let root = fake_proc("fresh", &[("4500/status", &status_text(b"app", 0))]);
+            let mut collector = LinuxCollector::default();
+            let scanned = scan(&mut collector, &root);
+            let _ = fs::remove_dir_all(&root);
+            assert_eq!(scanned.len(), 1);
+            collector.scan = Some(Scan {
+                at: Instant::now(),
+                threads: true,
+                rows: scanned,
+                kernel_threads: 0,
+                pids: HashMap::new(),
+                ios: HashMap::new(),
+            });
+            let now = Instant::now();
+            assert!(
+                !collector.scan_is_fresh(now),
+                "every sample scans by default"
+            );
+            collector.want_processes_every(Duration::from_secs(5));
+            assert!(collector.scan_is_fresh(now));
+            assert!(!collector.scan_is_fresh(now + Duration::from_secs(6)));
+            collector.want_threads(false);
+            assert!(
+                !collector.scan_is_fresh(now),
+                "a scan with thread rows does not stand in for one without"
+            );
+        }
+
+        /// The user column names the user (audit F-27).
+        #[test]
+        fn users_are_named() {
+            assert_eq!(user_name(0), "root");
+            assert_eq!(user_name(4_000_000), "4000000");
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (audit F-23): CPU time was converted as jiffies times
+    /// 10^9 over 100, which overflowed (and panicked in a debug build)
+    /// past about 5.85 CPU-years.
+    #[test]
+    fn total_cpu_time_survives_many_cpu_years() {
+        let six_years: u64 = 6 * 365 * 86_400 * 100;
+        let stat = PidStat {
+            flags: 0,
+            utime_jiffies: six_years,
+            stime_jiffies: 0,
+            priority: 20,
+            nice: 0,
+            start_jiffies: 0,
+            processor: 0,
+        };
+        let data = PidData {
+            stat: Some(stat),
+            comm: Some("busy\n".to_string()),
+            ..Default::default()
+        };
+        let row = process_row(7, &data, 1 << 30, 0.0, Some(u64::MAX));
+        assert_eq!(row.total_time_ns, Some(six_years * 10_000_000));
+        let huge = PidData {
+            stat: Some(PidStat {
+                utime_jiffies: u64::MAX,
+                stime_jiffies: u64::MAX,
+                start_jiffies: u64::MAX,
+                ..stat
+            }),
+            comm: Some("busy\n".to_string()),
+            ..Default::default()
+        };
+        let row = process_row(7, &huge, 1 << 30, 0.0, Some(u64::MAX));
+        assert_eq!(row.total_time_ns, Some(u64::MAX));
+        assert_eq!(row.start_time_secs, Some(u64::MAX));
+        assert!(parse_proc_meminfo(&format!("MemTotal: {} kB\n", u64::MAX)).is_some());
+    }
+
+    /// Regression (audit F-26): shared memory assumed 4 KiB pages.
+    #[test]
+    fn shared_memory_uses_the_page_size_given() {
+        assert_eq!(parse_pid_statm("10 5 3 1 0 2 0", 4096), Some(3 * 4096));
+        assert_eq!(parse_pid_statm("10 5 3 1 0 2 0", 65536), Some(3 * 65536));
+    }
+
+    /// `flags` is `stat` field 9, read beside the rest.
+    #[test]
+    fn pid_stat_reads_the_flags_field() {
+        let line = "9 (kworker/0:1) I 2 0 0 0 -1 69238880 0 0 0 0 7 3 0 0 20 0 1 0 50 0 0 \
+                    18446744073709551615 0 0 0 0 0 0 0 2147483647 0 0 0 0 17 2 0 0 0 0 0";
+        let stat = parse_pid_stat(line).expect("parses");
+        assert_eq!(stat.flags, 69_238_880);
+        assert!(stat.flags & PF_KTHREAD != 0);
+        assert_eq!(stat.utime_jiffies, 7);
+        assert_eq!(stat.stime_jiffies, 3);
+        assert_eq!(stat.processor, 2);
+    }
 
     #[test]
     fn proc_stat_parses_the_aggregate_away_and_orders_cores() {
@@ -2343,8 +2771,8 @@ mod tests {
         assert_eq!(row.virtual_bytes, 25700 * 1024);
         assert_eq!(row.resident_bytes, 17044 * 1024);
         assert_eq!(row.threads, 1);
-        // A parent of 0 is the kernel-thread set the `kthr` metric counts.
-        assert!(row.kernel_thread);
+        // Pid 1 has parent 0 but is not a kernel thread (audit F-24).
+        assert!(!row.kernel_thread);
         assert!(!row.is_thread);
     }
 

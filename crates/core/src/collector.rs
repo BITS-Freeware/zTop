@@ -40,4 +40,31 @@ pub trait Collector {
     fn execute_plan(&mut self, plan: &Plan) -> Vec<(u32, Result<(), String>)> {
         control::execute(plan)
     }
+
+    /// Whether the next samples should carry thread rows (Linux task
+    /// entries). The TUI asks for them only while its threads toggle
+    /// shows them, and the agent only while a client asks; reading
+    /// every task is most of a busy host's sampling cost. A collector
+    /// without thread rows ignores this.
+    fn want_threads(&mut self, wanted: bool) {
+        let _ = wanted;
+    }
+
+    /// How often the process list must be read afresh: `ZERO` (the
+    /// default) means every sample; a longer interval lets a collector
+    /// repeat its last list in between, which the agent asks for while
+    /// nobody reads the list. Host-wide metrics are read every sample
+    /// either way.
+    fn want_processes_every(&mut self, interval: std::time::Duration) {
+        let _ = interval;
+    }
+
+    /// Whether the processes this collector reports run on this
+    /// machine, so that reading their environment, open files or
+    /// syscalls here reads the process the row names. A remote
+    /// collector's pids belong to another machine (audit F-02), and a
+    /// replay's to no machine at all.
+    fn is_local(&self) -> bool {
+        true
+    }
 }

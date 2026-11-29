@@ -57,6 +57,9 @@ pub struct RemoteCollector {
     /// Through a hub: the machine to read (`?host=`); `None` reads the
     /// agent itself, or a hub's first machine.
     machine: Option<String>,
+    /// Ask for thread rows (`?threads=1`); agents leave them out
+    /// otherwise (decision 0079).
+    threads: bool,
 }
 
 /// An error status over TLS, named for what it means. A refused token
@@ -85,6 +88,7 @@ impl RemoteCollector {
             tls: None,
             token: None,
             machine: None,
+            threads: false,
         }
     }
 
@@ -101,6 +105,7 @@ impl RemoteCollector {
             timeout: Duration::from_secs(5),
             token,
             machine: None,
+            threads: false,
         })
     }
 
@@ -360,11 +365,25 @@ impl RemoteCollector {
 
 impl Collector for RemoteCollector {
     fn sample(&mut self) -> Result<Sample, CollectError> {
-        let mut envelope = self.fetch_envelope(&self.with_machine(SNAPSHOT_PATH))?;
+        let path = if self.threads {
+            format!("{SNAPSHOT_PATH}?threads=1")
+        } else {
+            SNAPSHOT_PATH.to_string()
+        };
+        let mut envelope = self.fetch_envelope(&self.with_machine(&path))?;
         serde_json::from_value(envelope["sample"].take()).map_err(|_| CollectError::Unavailable {
             origin: "agent",
             what: "an understandable sample",
         })
+    }
+
+    fn want_threads(&mut self, wanted: bool) {
+        self.threads = wanted;
+    }
+
+    /// The pids are the remote machine's.
+    fn is_local(&self) -> bool {
+        false
     }
 
     /// Forward the plan to the agent. Control needs the authenticated

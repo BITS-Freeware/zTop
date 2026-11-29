@@ -18,6 +18,7 @@ pub mod tls;
 pub mod serving;
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -51,8 +52,28 @@ const FULL_RESOLUTION: usize = 3600;
 /// bound.
 pub const MAX_HISTORY_SECONDS: u64 = 3600;
 
-/// How many history answers may be built at once.
+/// How many history answers may be built or sent at once.
 const HISTORY_READERS: usize = 2;
+
+/// How long one WebSocket message may take to send. The connection's
+/// write deadline already ends a peer that stops reading; this bounds
+/// the stream's own send as well (audit F-01).
+const SEND_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long a request for thread rows keeps the sampler reading them.
+/// Thread rows are most of a busy host's sampling cost and almost no
+/// client shows them, so they are read only while someone asks.
+const THREADS_WANTED_FOR: Duration = Duration::from_secs(30);
+
+/// How long after the last read of the process list the sampler keeps
+/// reading every process each tick. Past it, nobody is watching the
+/// process table, and the list is refreshed every
+/// [`IDLE_PROCESS_INTERVAL`] instead; the host-wide metrics the
+/// history keeps are still sampled every tick.
+const PROCESSES_WANTED_FOR: Duration = Duration::from_secs(15);
+
+/// How often the process list is refreshed while nobody reads it.
+const IDLE_PROCESS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The shared state behind every handler: the sample ring, the
 /// fan-out channel the live stream reads, and the auth.
@@ -78,10 +99,17 @@ pub struct AgentState {
     /// host where every sample fails answers 503 forever, and this is
     /// the reason, logged once per change instead of never.
     sample_error: Mutex<Option<String>>,
-    /// History answers being built right now. Each one clones and
-    /// serializes up to an hour of samples, so only a few run at once;
-    /// the rest are told to retry (decision 0069).
-    history_readers: tokio::sync::Semaphore,
+    /// History answers being built or sent right now. Each one clones
+    /// and serializes up to an hour of samples, so only a few run at
+    /// once; the rest are told to retry (decision 0069). A permit is
+    /// held until the answer's body has been handed to the connection,
+    /// so a client that does not read cannot pile up more of them
+    /// (decision 0079).
+    history_readers: Arc<tokio::sync::Semaphore>,
+    /// When a client last asked for thread rows (unix ms, 0 = never).
+    threads_wanted_ms: AtomicU64,
+    /// When a client last read the process list (unix ms, 0 = never).
+    processes_wanted_ms: AtomicU64,
 }
 
 impl Default for AgentState {
@@ -98,7 +126,9 @@ impl Default for AgentState {
             enforce_auth: false,
             allow_control: false,
             sample_error: Mutex::new(None),
-            history_readers: tokio::sync::Semaphore::new(HISTORY_READERS),
+            history_readers: Arc::new(tokio::sync::Semaphore::new(HISTORY_READERS)),
+            threads_wanted_ms: AtomicU64::new(0),
+            processes_wanted_ms: AtomicU64::new(0),
         }
     }
 }
@@ -126,6 +156,36 @@ impl AgentState {
         self.latest.lock().expect("latest lock").clone()
     }
 
+    /// Note that a client read the process list, with thread rows
+    /// when `threads`: the sampler keeps reading what is being read.
+    fn note_reader(&self, threads: bool) {
+        let now = auth::now_ms();
+        self.processes_wanted_ms.store(now, Ordering::Relaxed);
+        if threads {
+            self.threads_wanted_ms.store(now, Ordering::Relaxed);
+        }
+    }
+
+    /// What the sampler should read on its next tick, judged at `now`
+    /// (unix ms): thread rows, and the full process list every tick.
+    fn wanted(&self, now_ms: u64) -> (bool, bool) {
+        let recent = |at: u64, window: Duration| {
+            at != 0 && now_ms.saturating_sub(at) < window.as_millis() as u64
+        };
+        let streaming = self.sender.receiver_count() > 0;
+        (
+            recent(
+                self.threads_wanted_ms.load(Ordering::Relaxed),
+                THREADS_WANTED_FOR,
+            ),
+            streaming
+                || recent(
+                    self.processes_wanted_ms.load(Ordering::Relaxed),
+                    PROCESSES_WANTED_FOR,
+                ),
+        )
+    }
+
     /// Samples taken within the last `seconds` seconds, oldest first.
     pub fn since(&self, seconds: u64) -> Vec<Sample> {
         let ring = self.history.lock().expect("history lock");
@@ -145,6 +205,30 @@ impl AgentState {
 #[derive(Debug, serde::Deserialize)]
 struct HistoryQuery {
     seconds: Option<u64>,
+}
+
+/// The `threads` query parameter of the routes that carry a process
+/// list: thread rows are left out unless a client asks for them with
+/// `?threads=1` (decision 0079).
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ThreadsQuery {
+    threads: Option<String>,
+}
+
+impl ThreadsQuery {
+    /// Whether the client asked for thread rows.
+    pub fn wanted(&self) -> bool {
+        matches!(self.threads.as_deref(), Some("1" | "true"))
+    }
+}
+
+/// `sample` as a client that did or did not ask for thread rows gets
+/// it.
+pub fn for_client(mut sample: Sample, threads: bool) -> Sample {
+    if !threads {
+        sample.processes.retain(|process| !process.is_thread);
+    }
+    sample
 }
 
 /// The versioned envelope every `/v1` payload travels in.
@@ -335,7 +419,9 @@ pub async fn serve(
         enforce_auth: tls,
         allow_control,
         sample_error: Mutex::new(None),
-        history_readers: tokio::sync::Semaphore::new(HISTORY_READERS),
+        history_readers: Arc::new(tokio::sync::Semaphore::new(HISTORY_READERS)),
+        threads_wanted_ms: AtomicU64::new(0),
+        processes_wanted_ms: AtomicU64::new(0),
     });
     spawn_sampler(state.clone(), DEFAULT_INTERVAL);
     let listener = tokio::net::TcpListener::bind((bind, port)).await?;
@@ -383,11 +469,21 @@ fn spawn_sampler(state: Arc<AgentState>, interval: Duration) -> std::thread::Joi
 
     #[cfg(target_os = "linux")]
     {
-        std::thread::spawn(move || run::<ztop_core::linux::LinuxCollector>(state, interval))
+        std::thread::spawn(move || {
+            supervise(
+                || run::<ztop_core::linux::LinuxCollector>(state, interval),
+                sampler_stopped,
+            )
+        })
     }
     #[cfg(target_os = "macos")]
     {
-        std::thread::spawn(move || run::<ztop_core::macos_live::MacOsCollector>(state, interval))
+        std::thread::spawn(move || {
+            supervise(
+                || run::<ztop_core::macos_live::MacOsCollector>(state, interval),
+                sampler_stopped,
+            )
+        })
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -396,6 +492,31 @@ fn spawn_sampler(state: Arc<AgentState>, interval: Duration) -> std::thread::Joi
         let _ = (state, interval);
         std::thread::spawn(|| {})
     }
+}
+
+/// Run the sampler loop, which never returns on its own, and call
+/// `stopped` with the reason if it panics. Before this (audit F-16) a
+/// panic ended only the sampler thread, and the agent went on serving
+/// its last sample as if it were current.
+fn supervise(sampler: impl FnOnce(), stopped: impl FnOnce(String)) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(sampler));
+    let reason = match outcome {
+        Ok(()) => "the sampler loop returned".to_string(),
+        Err(payload) => payload
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string()),
+    };
+    stopped(reason);
+}
+
+/// The sampler stopped: exit non-zero, so the service manager restarts
+/// the agent instead of it serving a stale sample forever.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sampler_stopped(reason: String) {
+    eprintln!("ztop-agent: the sampler stopped ({reason}); exiting so the agent restarts");
+    std::process::exit(70);
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -546,7 +667,7 @@ async fn control(
         pids: body.pids,
         action: body.action,
     };
-    let results: Vec<serde_json::Value> = ztop_core::control::execute(&plan)
+    let results: Vec<serde_json::Value> = ztop_core::control::execute_remote(&plan)
         .into_iter()
         .map(|(pid, result)| match result {
             Ok(()) => serde_json::json!({ "pid": pid, "ok": true }),
@@ -645,6 +766,13 @@ async fn tokens_revoke(
 /// sampling works again, so a host that never samples says why without
 /// a line per second.
 fn tick<C: ztop_core::collector::Collector>(collector: &mut C, state: &AgentState) {
+    let (threads, processes) = state.wanted(auth::now_ms());
+    collector.want_threads(threads);
+    collector.want_processes_every(if processes {
+        Duration::ZERO
+    } else {
+        IDLE_PROCESS_INTERVAL
+    });
     match collector.sample() {
         Ok(sample) => {
             if state
@@ -670,12 +798,17 @@ fn tick<C: ztop_core::collector::Collector>(collector: &mut C, state: &AgentStat
     }
 }
 
-/// `GET /v1/snapshot`: the latest sample.
-async fn snapshot(State(state): State<Arc<AgentState>>) -> Response {
+/// `GET /v1/snapshot`: the latest sample, without thread rows unless
+/// `?threads=1`.
+async fn snapshot(State(state): State<Arc<AgentState>>, query: Query<ThreadsQuery>) -> Response {
+    let threads = query.wanted();
+    state.note_reader(threads);
     match state.latest() {
         Some(sample) => Json(Envelope {
             protocol: PROTOCOL_VERSION,
-            body: SnapshotBody { sample },
+            body: SnapshotBody {
+                sample: for_client(sample, threads),
+            },
         })
         .into_response(),
         None => no_sample_yet(),
@@ -687,9 +820,12 @@ struct SnapshotBody {
     sample: Sample,
 }
 
-/// `GET /v1/processes`: the latest sample's process list.
-async fn processes(State(state): State<Arc<AgentState>>) -> Response {
-    match state.latest() {
+/// `GET /v1/processes`: the latest sample's process list, without
+/// thread rows unless `?threads=1`.
+async fn processes(State(state): State<Arc<AgentState>>, query: Query<ThreadsQuery>) -> Response {
+    let threads = query.wanted();
+    state.note_reader(threads);
+    match state.latest().map(|sample| for_client(sample, threads)) {
         Some(sample) => Json(Envelope {
             protocol: PROTOCOL_VERSION,
             body: ProcessesBody {
@@ -711,14 +847,15 @@ struct ProcessesBody {
 /// `GET /v1/history?seconds=N`: samples from the last `N` seconds,
 /// oldest first, at most [`MAX_HISTORY_SECONDS`]; no parameter means
 /// that maximum. The answer echoes the window it used. While
-/// [`HISTORY_READERS`] answers are being built, another request gets
-/// 429 instead of queueing more copies of the ring (audit M2).
+/// [`HISTORY_READERS`] answers are being built or sent, another
+/// request gets 429 instead of queueing more copies of the ring (audit
+/// M2, F-01).
 async fn history(State(state): State<Arc<AgentState>>, query: Query<HistoryQuery>) -> Response {
     let seconds = query
         .seconds
         .unwrap_or(MAX_HISTORY_SECONDS)
         .min(MAX_HISTORY_SECONDS);
-    let Ok(_slot) = state.history_readers.try_acquire() else {
+    let Ok(slot) = state.history_readers.clone().try_acquire_owned() else {
         return (
             StatusCode::TOO_MANY_REQUESTS,
             [(axum::http::header::RETRY_AFTER, "1")],
@@ -740,7 +877,7 @@ async fn history(State(state): State<Arc<AgentState>>, query: Query<HistoryQuery
     match built {
         Ok(Ok(bytes)) => (
             [(axum::http::header::CONTENT_TYPE, "application/json")],
-            bytes,
+            serving::held_body(bytes, slot),
         )
             .into_response(),
         _ => (
@@ -766,25 +903,36 @@ fn no_sample_yet() -> Response {
 }
 
 /// `GET /v1/stream`: a WebSocket that carries every new sample as one
-/// text message, starting with the latest one.
-async fn stream(State(state): State<Arc<AgentState>>, upgrade: WebSocketUpgrade) -> Response {
-    upgrade.on_upgrade(move |socket| stream_loop(state, socket))
+/// text message, starting with the latest one; without thread rows
+/// unless `?threads=1`.
+async fn stream(
+    State(state): State<Arc<AgentState>>,
+    query: Query<ThreadsQuery>,
+    upgrade: WebSocketUpgrade,
+) -> Response {
+    let threads = query.wanted();
+    upgrade.on_upgrade(move |socket| stream_loop(state, socket, threads))
 }
 
 /// The live stream for one client: the latest sample first, then one
 /// message per tick. A client that cannot keep up is closed (the
-/// broadcast queue overflows) rather than slowing the sampler down.
-async fn stream_loop(state: Arc<AgentState>, mut socket: WebSocket) {
+/// broadcast queue overflows) rather than slowing the sampler down,
+/// and so is one whose send does not finish within [`SEND_DEADLINE`].
+async fn stream_loop(state: Arc<AgentState>, mut socket: WebSocket, threads: bool) {
     let mut receiver = state.sender.subscribe();
+    state.note_reader(threads);
     if let Some(sample) = state.latest()
-        && send_sample(&mut socket, &sample).await.is_err()
+        && send_sample(&mut socket, &sample, threads).await.is_err()
     {
         return;
     }
     loop {
         match receiver.recv().await {
             Ok(sample) => {
-                if send_sample(&mut socket, &sample).await.is_err() {
+                if threads {
+                    state.note_reader(true);
+                }
+                if send_sample(&mut socket, &sample, threads).await.is_err() {
                     return;
                 }
             }
@@ -799,15 +947,25 @@ async fn stream_loop(state: Arc<AgentState>, mut socket: WebSocket) {
     }
 }
 
-async fn send_sample(socket: &mut WebSocket, sample: &Sample) -> Result<(), axum::Error> {
+async fn send_sample(
+    socket: &mut WebSocket,
+    sample: &Sample,
+    threads: bool,
+) -> Result<(), axum::Error> {
     let text = serde_json::to_string(&Envelope {
         protocol: PROTOCOL_VERSION,
         body: SnapshotBody {
-            sample: sample.clone(),
+            sample: for_client(sample.clone(), threads),
         },
     })
     .expect("a sample serializes");
-    socket.send(Message::Text(text.into())).await
+    match tokio::time::timeout(SEND_DEADLINE, socket.send(Message::Text(text.into()))).await {
+        Ok(sent) => sent,
+        Err(_) => Err(axum::Error::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "the client stopped reading the stream",
+        ))),
+    }
 }
 
 #[cfg(test)]
@@ -1068,6 +1226,51 @@ mod tests {
         assert!(results[1]["error"].as_str().is_some_and(|e| !e.is_empty()));
     }
 
+    /// Regression (audit F-03): a thread id sent to `/v1/control` was
+    /// signalled, which on Linux reaches the whole process. It is
+    /// refused now.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn control_refuses_a_thread_id() {
+        let mut inner = AgentState {
+            allow_control: true,
+            ..AgentState::default()
+        };
+        inner.enforce_auth = true;
+        let state = Arc::new(inner);
+        let token = control_token(&state, vec!["read".to_string(), "control".to_string()]);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            sender
+                .send(unsafe { libc::syscall(libc::SYS_gettid) } as u32)
+                .expect("tid");
+            let _ = wait.recv();
+        });
+        let tid = receiver.recv().expect("tid");
+        let response = control(
+            State(state),
+            bearer(&token),
+            Json(ControlBody {
+                pids: vec![tid],
+                action: ztop_core::control::Control::Signal(0),
+            }),
+        )
+        .await
+        .into_response();
+        release.send(()).expect("release");
+        worker.join().expect("join");
+        let value: serde_json::Value =
+            serde_json::from_str(&body_text(response).await).expect("json");
+        assert_eq!(value["results"][0]["ok"], false);
+        assert!(
+            value["results"][0]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("is a thread of process")),
+            "{value}"
+        );
+    }
+
     /// Regression: the token routes sat behind the same check as a
     /// snapshot, so a read-only token could list every client and
     /// revoke the owner's control token, and plain loopback serving
@@ -1272,9 +1475,12 @@ mod tests {
 
     #[tokio::test]
     async fn snapshot_says_no_sample_yet_before_the_first_one() {
-        let response = snapshot(State(Arc::new(AgentState::default())))
-            .await
-            .into_response();
+        let response = snapshot(
+            State(Arc::new(AgentState::default())),
+            Query(ThreadsQuery::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -1282,7 +1488,9 @@ mod tests {
     async fn snapshot_carries_the_protocol_version() {
         let state = Arc::new(AgentState::default());
         state.push(a_sample());
-        let response = snapshot(State(state)).await.into_response();
+        let response = snapshot(State(state), Query(ThreadsQuery::default()))
+            .await
+            .into_response();
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1296,7 +1504,9 @@ mod tests {
     async fn processes_list_the_latest_samples_processes() {
         let state = Arc::new(AgentState::default());
         state.push(a_sample_with_processes(3));
-        let response = processes(State(state)).await.into_response();
+        let response = processes(State(state), Query(ThreadsQuery::default()))
+            .await
+            .into_response();
         assert_eq!(response.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1376,6 +1586,117 @@ mod tests {
         drop(held);
         let freed = history(State(state), Query(HistoryQuery { seconds: None })).await;
         assert_eq!(freed.status(), StatusCode::OK);
+    }
+
+    /// Regression (audit F-01): the reader slot was given back when the
+    /// handler returned, before the body was written, so a client that
+    /// did not read could stall any number of hour-long answers and
+    /// pin their memory. The slot now lasts until the body is taken.
+    #[tokio::test]
+    async fn a_history_answer_holds_its_reader_slot_until_it_is_read() {
+        let state = Arc::new(AgentState::default());
+        state.push(a_sample());
+        let mut unread = Vec::new();
+        for _ in 0..HISTORY_READERS {
+            let answer = history(State(state.clone()), Query(HistoryQuery { seconds: None })).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+            unread.push(answer);
+        }
+        let busy = history(State(state.clone()), Query(HistoryQuery { seconds: None })).await;
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        let first = unread.remove(0);
+        let text = body_text(first).await;
+        assert!(text.contains("\"samples\""), "{text}");
+        let after = history(State(state), Query(HistoryQuery { seconds: None })).await;
+        assert_eq!(
+            after.status(),
+            StatusCode::OK,
+            "a read answer frees its slot"
+        );
+    }
+
+    fn a_thread(pid: u32, group: u32) -> Process {
+        Process {
+            parent: Some(group),
+            is_thread: true,
+            ..a_process(pid)
+        }
+    }
+
+    /// Regression (audit F-03): thread rows went to every client as if
+    /// they were processes. They are left out unless asked for, on the
+    /// snapshot, the process list and the stream alike.
+    #[tokio::test]
+    async fn thread_rows_are_served_only_on_request() {
+        let state = Arc::new(AgentState::default());
+        let mut sample = a_sample();
+        sample.processes = vec![a_process(10), a_thread(11, 10), a_process(12)];
+        state.push(sample);
+        let pids = |value: serde_json::Value| -> Vec<u64> {
+            value
+                .as_array()
+                .expect("rows")
+                .iter()
+                .map(|row| row["pid"].as_u64().expect("pid"))
+                .collect()
+        };
+        let json =
+            |text: String| -> serde_json::Value { serde_json::from_str(&text).expect("json") };
+        let plain = json(
+            body_text(snapshot(State(state.clone()), Query(ThreadsQuery::default())).await).await,
+        );
+        assert_eq!(pids(plain["sample"]["processes"].clone()), [10, 12]);
+        let asked = ThreadsQuery {
+            threads: Some("1".to_string()),
+        };
+        let with = json(body_text(snapshot(State(state.clone()), Query(asked)).await).await);
+        assert_eq!(pids(with["sample"]["processes"].clone()), [10, 11, 12]);
+        let listed = json(
+            body_text(processes(State(state.clone()), Query(ThreadsQuery::default())).await).await,
+        );
+        assert_eq!(listed["count"], 2);
+        assert_eq!(pids(listed["processes"].clone()), [10, 12]);
+        assert_eq!(
+            for_client(state.latest().expect("latest"), false)
+                .processes
+                .len(),
+            2,
+            "the stream filters the same way"
+        );
+    }
+
+    /// The sampler reads thread rows only while a client asks for them,
+    /// and the whole process list every tick only while one reads it.
+    #[test]
+    fn the_sampler_reads_what_clients_read() {
+        let state = AgentState::default();
+        let now = auth::now_ms();
+        assert_eq!(state.wanted(now), (false, false), "nobody has asked");
+        state.note_reader(false);
+        assert_eq!(state.wanted(auth::now_ms()), (false, true));
+        state.note_reader(true);
+        assert_eq!(state.wanted(auth::now_ms()), (true, true));
+        let later = auth::now_ms() + THREADS_WANTED_FOR.as_millis() as u64 + 1;
+        assert_eq!(state.wanted(later), (false, false), "asks expire");
+        let _stream = state.sender.subscribe();
+        assert_eq!(
+            state.wanted(later),
+            (false, true),
+            "a live stream reads every tick"
+        );
+    }
+
+    /// Regression (audit F-16): a panic ended only the sampler thread,
+    /// and the agent kept serving its last sample. The supervisor now
+    /// reports it, and the agent exits so its service restarts it.
+    #[test]
+    fn a_sampler_panic_is_reported_not_swallowed() {
+        let mut reason = None;
+        supervise(
+            || panic!("a kernel value out of range"),
+            |why| reason = Some(why),
+        );
+        assert_eq!(reason.as_deref(), Some("a kernel value out of range"));
     }
 
     #[test]
