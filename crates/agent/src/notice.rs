@@ -6,9 +6,12 @@
 //! A log file is the risky one: launchd and Homebrew create theirs with
 //! the default umask, readable by every local user, and anyone who reads
 //! a live code can pair. So before the code is printed into a regular
-//! file, the file is narrowed to its owner; when that is impossible
-//! (another user owns it), the code goes to a 0600 file in the state
-//! directory instead and the log only says where.
+//! file, the file is narrowed to its owner. A file other users could
+//! read until then never gets the code: anyone who opened it before it
+//! was narrowed still holds it open and would read the code (audit
+//! F-19), so the code goes to a 0600 file in the state directory
+//! instead and the log only says where. Services ask for codes with
+//! `ztop pair` instead of printing one at every start.
 
 use std::io::Write;
 use std::path::Path;
@@ -26,7 +29,9 @@ pub enum Exposure {
 
 /// Judge the output behind `file`, narrowing a regular file this user
 /// owns to mode 0600 (keeping the owner's bits) when group or others
-/// could read it.
+/// could read it. A file that was readable by others stays `Shared`
+/// even once narrowed: a descriptor opened before the change still
+/// reads everything written after it.
 #[cfg(unix)]
 pub fn exposure_of(file: &std::fs::File) -> Exposure {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -51,7 +56,10 @@ pub fn exposure_of(file: &std::fs::File) -> Exposure {
         ));
     }
     match file.set_permissions(std::fs::Permissions::from_mode(mode & 0o700)) {
-        Ok(()) => Exposure::Private,
+        Ok(()) => Exposure::Shared(
+            "standard output is a log file other users could read until now (it is narrowed to its owner, but a reader who opened it earlier still can)"
+                .to_string(),
+        ),
         Err(error) => Exposure::Shared(format!(
             "standard output is a log file readable by other users, and narrowing it failed: {error}"
         )),
@@ -145,20 +153,25 @@ mod tests {
 
     /// Regression: launchd wrote the agent's standard output, pairing
     /// code included, to a world-readable /tmp file. A log file this
-    /// user owns is narrowed to 0600 before the code is printed.
+    /// user owns is narrowed to 0600, and (audit F-19) still gets no
+    /// code: a reader who opened it before the change keeps reading.
     #[test]
-    fn a_world_readable_log_is_narrowed_before_the_code_is_printed() {
+    fn a_world_readable_log_is_narrowed_and_gets_no_code() {
         let dir = scratch("narrow");
         let path = dir.join("agent.log");
         std::fs::write(&path, "").expect("log");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let early_reader = std::fs::File::open(&path).expect("another reader");
         let file = std::fs::OpenOptions::new()
             .append(true)
             .open(&path)
             .expect("open");
-        assert_eq!(exposure_of(&file), Exposure::Private);
+        assert!(matches!(exposure_of(&file), Exposure::Shared(_)));
         let mode = std::fs::metadata(&path).expect("stat").permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        drop(early_reader);
+        // A log that was private all along takes the code.
+        assert_eq!(exposure_of(&file), Exposure::Private);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

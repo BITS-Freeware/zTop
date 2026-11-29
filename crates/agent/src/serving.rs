@@ -136,28 +136,31 @@ impl Incoming for tokio::net::TcpListener {
     }
 }
 
-/// The key the per-peer cap counts under: an IPv4 address (an
-/// IPv4-mapped IPv6 address counts as its IPv4 one), or the /64 an
-/// IPv6 address sits in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PeerKey {
-    V4([u8; 4]),
-    V6([u8; 8]),
+/// The address one peer is counted as: an IPv4 address as it is (an
+/// IPv4-mapped IPv6 address as its IPv4 one), an IPv6 address as the
+/// /64 it sits in, the block one host usually gets. The per-peer
+/// connection cap and the pairing guess spacing both count this way.
+pub fn peer_block(address: IpAddr) -> IpAddr {
+    match address {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let mut octets = v6.octets();
+                octets[8..].fill(0);
+                IpAddr::V6(octets.into())
+            }
+        },
+    }
 }
+
+/// The key the per-peer cap counts under; see [`peer_block`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct PeerKey(IpAddr);
 
 impl PeerKey {
     fn of(address: IpAddr) -> PeerKey {
-        match address {
-            IpAddr::V4(v4) => PeerKey::V4(v4.octets()),
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => PeerKey::V4(v4.octets()),
-                None => {
-                    let mut prefix = [0u8; 8];
-                    prefix.copy_from_slice(&v6.octets()[..8]);
-                    PeerKey::V6(prefix)
-                }
-            },
-        }
+        PeerKey(peer_block(address))
     }
 }
 
@@ -684,15 +687,17 @@ mod tests {
             .await
             .expect("served once the stalled peers are dropped");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
-        // The stalled peers were closed: after what was buffered for
-        // them, their reads end.
+        // The stalled peers were closed. This is checked without
+        // reading from them, because a read would let the stalled
+        // write progress and keep the connection alive.
         for mut peer in stalled {
-            assert!(
-                read_until_closed(&mut peer, Duration::from_secs(5))
-                    .await
-                    .is_some(),
-                "a peer that never read must be closed"
-            );
+            let closed = tokio::time::timeout(Duration::from_secs(5), async {
+                while peer.write(&[]).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(closed.is_ok(), "a peer that never read must be closed");
         }
     }
 

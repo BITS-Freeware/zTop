@@ -542,15 +542,26 @@ pub fn save_host_token(dir: &Path, host: &str, pin: &str, token: &str) -> std::i
         crate::paths::create_private_dir(parent)?;
     }
     let record = serde_json::json!({ "host": host, "pin": pin, "token": token });
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&file)?;
-    serde_json::to_writer_pretty(&mut file, &record)?;
-    Ok(())
+    // A fresh 0600 file renamed over the old one: writing in place kept
+    // the mode of a file that already existed, however wide (audit
+    // F-21), and a crash mid-write left half a record.
+    let temporary = file.with_extension(format!("tmp-{}", std::process::id()));
+    let _ = std::fs::remove_file(&temporary);
+    let written = (|| {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)?;
+        serde_json::to_writer_pretty(&mut out, &record)?;
+        out.sync_all()?;
+        std::fs::rename(&temporary, &file)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
 }
 
 /// The saved `(pin, token)` for `host`, or `None` when the host was
@@ -605,7 +616,11 @@ impl Deadlined {
     fn connect(target: &str, timeout: Duration) -> Result<Self, CollectError> {
         let deadline = Instant::now() + timeout;
         let mut last = None;
-        for addr in target.to_socket_addrs().map_err(CollectError::Io)? {
+        let addresses = resolve_within(target, deadline, |target| {
+            target.to_socket_addrs().map(Iterator::collect)
+        })
+        .map_err(CollectError::Io)?;
+        for addr in addresses {
             let left = time_left(deadline).map_err(CollectError::Io)?;
             match TcpStream::connect_timeout(&addr, left) {
                 Ok(tcp) => return Ok(Self { tcp, deadline }),
@@ -627,6 +642,35 @@ impl Deadlined {
             tcp,
             deadline: Instant::now() + timeout,
         }
+    }
+}
+
+/// `target`'s addresses, resolved before `deadline`. A literal address
+/// needs no lookup; a name is looked up on a helper thread, because the
+/// system resolver has no timeout of its own and could hold a fetch far
+/// past its deadline (audit F-21). A lookup that outlives the deadline
+/// is left to finish on its own.
+fn resolve_within(
+    target: &str,
+    deadline: Instant,
+    resolve: fn(&str) -> std::io::Result<Vec<std::net::SocketAddr>>,
+) -> std::io::Result<Vec<std::net::SocketAddr>> {
+    if let Ok(address) = target.parse::<std::net::SocketAddr>() {
+        return Ok(vec![address]);
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let name = target.to_string();
+    std::thread::Builder::new()
+        .name("ztop-resolve".to_string())
+        .spawn(move || {
+            let _ = sender.send(resolve(&name));
+        })?;
+    match receiver.recv_timeout(time_left(deadline)?) {
+        Ok(result) => result,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "looking up the target's address took longer than the timeout",
+        )),
     }
 }
 
@@ -877,6 +921,65 @@ mod tests {
             Some(("SHA256:01".to_string(), "tok-b".to_string()))
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression (audit F-21): a token file that already existed with
+    /// a mode others could read kept that mode when a token was saved
+    /// into it.
+    #[test]
+    fn a_saved_token_file_is_private_even_when_it_was_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ztop-hosts-mode-{}", std::process::id()));
+        save_host_token(&dir, "host-a:7100", "SHA256:00", "tok-a").expect("saves");
+        let file = host_file(&dir, "host-a:7100");
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("widen");
+        save_host_token(&dir, "host-a:7100", "SHA256:00", "tok-b").expect("saves");
+        let mode = std::fs::metadata(&file).expect("file").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            load_host_token(&dir, "host-a:7100").map(|(_, token)| token),
+            Some("tok-b".to_string())
+        );
+        let leftovers = std::fs::read_dir(&dir)
+            .expect("dir")
+            .filter(|entry| {
+                entry
+                    .as_ref()
+                    .is_ok_and(|entry| entry.file_name().to_string_lossy().contains("tmp-"))
+            })
+            .count();
+        assert_eq!(leftovers, 0, "no temporary file is left behind");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Regression (audit F-21): the address lookup ran before the
+    /// connect deadline started, so a slow resolver held a fetch past
+    /// its timeout.
+    #[test]
+    fn a_slow_lookup_ends_at_the_deadline() {
+        fn slow(_: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(Vec::new())
+        }
+        let started = Instant::now();
+        let error = resolve_within(
+            "slow.invalid:7100",
+            Instant::now() + Duration::from_millis(100),
+            slow,
+        )
+        .expect_err("the lookup outlives the deadline");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // A literal address needs no lookup at all.
+        assert_eq!(
+            resolve_within(
+                "127.0.0.1:7100",
+                Instant::now() + Duration::from_millis(1),
+                slow
+            )
+            .expect("literal"),
+            vec!["127.0.0.1:7100".parse().expect("address")]
+        );
     }
 
     #[test]

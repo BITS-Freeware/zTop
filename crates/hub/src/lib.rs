@@ -571,9 +571,18 @@ struct PairBody {
 
 /// `POST /v1/pair`: trade the hub's pairing code for a hub token.
 /// The response is the agent's shape; the token only opens the hub.
-async fn pair(State(state): State<Arc<HubState>>, Json(body): Json<PairBody>) -> Response {
+async fn pair(
+    State(state): State<Arc<HubState>>,
+    peer: Option<axum::Extension<ztop_agent::serving::Peer>>,
+    Json(body): Json<PairBody>,
+) -> Response {
     let mut auth = state.auth.lock().expect("auth");
-    ztop_agent::pair_response(&mut auth, &body.code, "ztop-hub")
+    ztop_agent::pair_response_from(
+        &mut auth,
+        &body.code,
+        "ztop-hub",
+        peer.and_then(|peer| peer.0.0),
+    )
 }
 
 /// `GET /v1/hosts`: what the hub watches, unreachable hosts last.
@@ -802,6 +811,9 @@ fn bind_rules(bind: std::net::IpAddr, tls: bool) -> Result<(), String> {
 /// answer clients until the process is stopped. With `pair`, print a
 /// pairing code for clients. With `tls`, serve HTTPS with the same
 /// self-signed certificate scheme as the agent and enforce tokens.
+/// With `pair_on_request`, `ztop pair --hub` run as this user asks the
+/// running hub for a code (decision 0079).
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     bind: std::net::IpAddr,
     port: u16,
@@ -810,6 +822,7 @@ pub async fn serve(
     pair: bool,
     allow_manage: bool,
     tls: bool,
+    pair_on_request: bool,
 ) -> std::io::Result<()> {
     bind_rules(bind, tls).map_err(std::io::Error::other)?;
     let config = HubConfig::load(agents_path)?;
@@ -853,9 +866,36 @@ pub async fn serve(
         })?;
         let material = ztop_agent::tls::load_or_create(&dir.join("hub"))?;
         println!("TLS fingerprint: {}", material.fingerprint);
+        if pair_on_request {
+            open_pair_socket(&state, Some(material.fingerprint.clone()), allow_manage);
+        }
         return ztop_agent::serving::serve(listener, Some(material.config), router(state)).await;
     }
+    if pair_on_request {
+        open_pair_socket(&state, None, allow_manage);
+    }
     ztop_agent::serving::serve(listener, None, router(state)).await
+}
+
+/// Answer `ztop pair --hub` on the hub's state directory socket. Hub
+/// tokens only read: the hub has no control to grant.
+fn open_pair_socket(state: &Arc<HubState>, fingerprint: Option<String>, allow_manage: bool) {
+    let Some(dir) = ztop_core::paths::state_dir().map(|dir| dir.join("hub")) else {
+        return;
+    };
+    let held = state.clone();
+    let issue = ztop_agent::pair_socket::issuer(
+        move |rights| ztop_agent::pair_socket::start_on(&held.auth, rights),
+        false,
+        allow_manage,
+    );
+    match ztop_agent::pair_socket::listen(&dir, issue, fingerprint) {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "ztop-hub: another hub answers `ztop pair --hub` for this user; this one does not"
+        ),
+        Err(error) => eprintln!("ztop-hub: `ztop pair --hub` is unavailable: {error}"),
+    }
 }
 
 /// Start one poller per agent plus the retention prune. Each poller

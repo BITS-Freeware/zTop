@@ -13,6 +13,7 @@
 
 pub mod auth;
 pub mod notice;
+pub mod pair_socket;
 pub mod tls;
 // The accept loop the agent and the hub serve through (decision 0064).
 pub mod serving;
@@ -373,6 +374,9 @@ fn advertise_with(
 /// enforce tokens (decision 0003: TLS is the trust boundary); a bind
 /// wider than loopback requires it (decision 0044). With `advertise`
 /// and TLS, the agent is discoverable over Bonjour as `_ztop._tcp`.
+/// With `pair_on_request`, `ztop pair` run as this user asks the
+/// running agent for a code (decision 0079).
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     bind: std::net::IpAddr,
     port: u16,
@@ -381,6 +385,7 @@ pub async fn serve(
     allow_control: bool,
     allow_manage: bool,
     should_advertise: bool,
+    pair_on_request: bool,
 ) -> std::io::Result<()> {
     bind_rules(bind, tls).map_err(std::io::Error::other)?;
     let mut auth = match ztop_core::paths::state_dir() {
@@ -438,9 +443,46 @@ pub async fn serve(
         })?;
         let material = tls::load_or_create(&dir)?;
         println!("TLS fingerprint: {}", material.fingerprint);
+        if pair_on_request {
+            open_pair_socket(
+                &state,
+                Some(material.fingerprint.clone()),
+                allow_control,
+                allow_manage,
+            );
+        }
         return tls::serve_on_tls(state, listener, material.config).await;
     }
+    if pair_on_request {
+        open_pair_socket(&state, None, allow_control, allow_manage);
+    }
     serve_on(state, listener).await
+}
+
+/// Answer `ztop pair` on the state directory's socket, saying why not
+/// when it cannot.
+fn open_pair_socket(
+    state: &Arc<AgentState>,
+    fingerprint: Option<String>,
+    allow_control: bool,
+    allow_manage: bool,
+) {
+    let Some(dir) = ztop_core::paths::state_dir() else {
+        return;
+    };
+    let held = state.clone();
+    let issue = pair_socket::issuer(
+        move |rights| pair_socket::start_on(&held.auth, rights),
+        allow_control,
+        allow_manage,
+    );
+    match pair_socket::listen(&dir, issue, fingerprint) {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "ztop-agent: another agent answers `ztop pair` for this user; this one does not"
+        ),
+        Err(error) => eprintln!("ztop-agent: `ztop pair` is unavailable: {error}"),
+    }
 }
 
 /// Serve the router over an already-bound listener: the seam the
@@ -536,9 +578,18 @@ struct PairBody {
 /// `POST /v1/pair`: trade the agent's pairing code for a token. Works
 /// even when auth is not enforced (a loopback client may pair ahead of
 /// a later TLS setup).
-async fn pair(State(state): State<Arc<AgentState>>, Json(body): Json<PairBody>) -> Response {
+async fn pair(
+    State(state): State<Arc<AgentState>>,
+    peer: Option<axum::Extension<serving::Peer>>,
+    Json(body): Json<PairBody>,
+) -> Response {
     let mut auth = state.auth.lock().expect("auth");
-    pair_response(&mut auth, &body.code, "ztop-agent")
+    pair_response_from(
+        &mut auth,
+        &body.code,
+        "ztop-agent",
+        peer.and_then(|peer| peer.0.0),
+    )
 }
 
 /// Answer one pairing attempt against `auth`: the token on success,
@@ -547,8 +598,19 @@ async fn pair(State(state): State<Arc<AgentState>>, Json(body): Json<PairBody>) 
 /// guessing rules hold on both doors. `service` names the server in
 /// the note printed when wrong guesses burn the code.
 pub fn pair_response(auth: &mut auth::Auth, code: &str, service: &str) -> Response {
+    pair_response_from(auth, code, service, None)
+}
+
+/// [`pair_response`] for an attempt from `peer`, whose guesses are
+/// spaced on their own (audit F-19).
+pub fn pair_response_from(
+    auth: &mut auth::Auth,
+    code: &str,
+    service: &str,
+    peer: Option<std::net::IpAddr>,
+) -> Response {
     let had_code = auth.pending_code().is_some();
-    match auth.pair(code, auth::now_ms()) {
+    match auth.pair_from(code, auth::now_ms(), peer) {
         Ok(token) => Json(serde_json::json!({
             "protocol": PROTOCOL_VERSION,
             "token": token,
@@ -557,7 +619,7 @@ pub fn pair_response(auth: &mut auth::Auth, code: &str, service: &str) -> Respon
         Err(auth::AuthError::BadCode) => {
             if had_code && auth.pending_code().is_none() {
                 eprintln!(
-                    "{service}: the pairing code was burned by wrong guesses or expired; restart with --pair for a new one"
+                    "{service}: the pairing code was burned by wrong guesses or expired; run `ztop pair` for a new one"
                 );
             }
             (

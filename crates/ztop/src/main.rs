@@ -67,19 +67,26 @@ enum Command {
         /// --tls, so no unauthenticated metrics ever leave the machine.
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
-        /// Show a pairing code a client can trade for a token.
+        /// Show a pairing code a client can trade for a token. A
+        /// service should leave this out: run `ztop pair` when you
+        /// pair a client instead.
         #[arg(long)]
         pair: bool,
         /// Let paired tokens send signals and renice here.
         #[arg(long)]
         allow_control: bool,
-        /// Let the token paired with --pair list and revoke tokens.
-        /// Pair your own client with it, not every client.
-        #[arg(long, requires = "pair")]
+        /// Let a code grant token management: the code --pair prints,
+        /// or one from `ztop pair --manage`. Pair your own client with
+        /// it, not every client.
+        #[arg(long)]
         allow_manage: bool,
         /// Skip the Bonjour advertisement that --tls turns on.
         #[arg(long)]
         no_advertise: bool,
+        /// Hand out no codes once started: `ztop pair` gets no answer
+        /// from this agent.
+        #[arg(long)]
+        no_pair_socket: bool,
         /// Serve HTTPS with a self-signed certificate and require tokens.
         #[arg(long)]
         tls: bool,
@@ -100,16 +107,45 @@ enum Command {
         /// Address to bind; anything wider than loopback needs --tls.
         #[arg(long, default_value = "127.0.0.1")]
         bind: String,
-        /// Print a pairing code so a client can pair with the hub.
+        /// Print a pairing code so a client can pair with the hub. A
+        /// service should leave this out: run `ztop pair --hub` when
+        /// you pair a client instead.
         #[arg(long)]
         pair: bool,
-        /// Let the token paired with --pair list and revoke tokens.
-        #[arg(long, requires = "pair")]
+        /// Let a code grant token management: the code --pair prints,
+        /// or one from `ztop pair --hub --manage`.
+        #[arg(long)]
         allow_manage: bool,
+        /// Hand out no codes once started: `ztop pair --hub` gets no
+        /// answer from this hub.
+        #[arg(long)]
+        no_pair_socket: bool,
         /// Serve HTTPS with a self-signed certificate and enforce
         /// tokens.
         #[arg(long)]
         tls: bool,
+    },
+    /// Ask this user's running agent (or hub) for a pairing code, to
+    /// pair one client. Prints the code and the TLS fingerprint.
+    Pair {
+        /// Ask the hub instead of the agent.
+        #[arg(long)]
+        hub: bool,
+        /// A code that also grants token management; the server must
+        /// have been started with --allow-manage.
+        #[arg(long)]
+        manage: bool,
+        /// Print one line of JSON: {"code", "fingerprint",
+        /// "valid_seconds"}.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print the TLS fingerprint of this user's agent (or hub) from its
+    /// certificate, for pinning.
+    Fingerprint {
+        /// The hub's fingerprint instead of the agent's.
+        #[arg(long)]
+        hub: bool,
     },
     /// Drive the TUI from a remote agent or hub.
     Connect {
@@ -124,9 +160,14 @@ enum Command {
         #[arg(long, requires = "tls")]
         pin: Option<String>,
         /// The agent's pairing code, traded once for a token and then
-        /// saved under the state directory for this host.
-        #[arg(long, requires = "tls")]
+        /// saved under the state directory for this host. `-` reads it
+        /// from standard input, or asks for it on a terminal, so it
+        /// never shows in the process list other users can read.
+        #[arg(long, requires = "tls", conflicts_with = "code_file")]
         code: Option<String>,
+        /// Read the pairing code from the first line of this file.
+        #[arg(long, requires = "tls")]
+        code_file: Option<PathBuf>,
         /// Read one sample, print a one-line summary, and exit: the
         /// non-interactive client for scripts and CI pairing checks.
         #[arg(long)]
@@ -206,7 +247,7 @@ fn connect_once(
     let system = if sample.system.is_empty() {
         "system unknown".to_string()
     } else {
-        sample.system.clone()
+        printable(&sample.system)
     };
     println!(
         "{target} · {system} · up {seconds} · cpu {cpu} · mem {}/{} GiB · swap {}/{} GiB · load {:.2} {:.2} {:.2} · {} processes",
@@ -219,6 +260,87 @@ fn connect_once(
         sample.load_avg[2],
         sample.processes.len(),
     );
+    Ok(())
+}
+
+/// `text` from a remote server with control characters replaced, so a
+/// paired server cannot move the cursor or rewrite the terminal of the
+/// person reading its summary (audit F-30).
+fn printable(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
+/// The pairing code `connect` trades: given on the command line, `-`
+/// for standard input (a prompt on a terminal), or a file's first
+/// line. `None` when no code was given.
+fn pairing_code(
+    given: Option<&str>,
+    file: Option<&std::path::Path>,
+    stdin: &mut dyn std::io::BufRead,
+    terminal: bool,
+) -> Result<Option<String>, String> {
+    let line = match (given, file) {
+        (Some("-"), _) => {
+            if terminal {
+                eprint!("Pairing code: ");
+            }
+            let mut line = String::new();
+            stdin
+                .read_line(&mut line)
+                .map_err(|error| format!("reading the pairing code failed: {error}"))?;
+            line
+        }
+        (Some(code), _) => {
+            eprintln!(
+                "ztop: a code given on the command line is visible to other users while this runs; pass --code - to type it instead"
+            );
+            code.to_string()
+        }
+        (None, Some(path)) => std::fs::read_to_string(path)
+            .map_err(|error| format!("reading {} failed: {error}", path.display()))?
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+        (None, None) => return Ok(None),
+    };
+    let code = line.trim().to_string();
+    if code.is_empty() {
+        return Err("the pairing code is empty".to_string());
+    }
+    Ok(Some(code))
+}
+
+/// The saved token to reuse under `pin`: only one saved under the same
+/// pin. Before this (audit F-20) a saved token went to whatever host
+/// answered under a newly typed pin.
+fn saved_token_for(pin: &str, saved: Option<(String, String)>) -> Option<String> {
+    let given = ztop_core::client::parse_pin(pin)?;
+    saved
+        .filter(|(saved_pin, _)| ztop_core::client::parse_pin(saved_pin) == Some(given))
+        .map(|(_, token)| token)
+}
+
+/// `ztop pair`: ask the running server for a code and print it.
+fn pair_command(hub: bool, manage: bool, json: bool) -> Result<(), Box<dyn Error>> {
+    let dir = ztop_core::paths::state_dir().ok_or("pair: no home directory")?;
+    let dir = if hub { dir.join("hub") } else { dir };
+    let offer = ztop_agent::pair_socket::request(&dir, manage)?;
+    if json {
+        println!("{}", serde_json::to_string(&offer)?);
+        return Ok(());
+    }
+    println!(
+        "Pairing code: {} (valid for {} minutes)",
+        offer.code,
+        offer.valid_seconds / 60
+    );
+    match &offer.fingerprint {
+        Some(fingerprint) => println!("TLS fingerprint: {fingerprint}"),
+        None => println!("This server does not serve TLS: it pairs local clients only."),
+    }
     Ok(())
 }
 
@@ -268,6 +390,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             allow_control,
             allow_manage,
             no_advertise,
+            no_pair_socket,
             tls,
         }) => {
             let bind: std::net::IpAddr = match bind.parse() {
@@ -288,6 +411,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 allow_control,
                 allow_manage,
                 !no_advertise,
+                !no_pair_socket,
             ))?;
         }
         Some(Command::Hub {
@@ -297,6 +421,7 @@ fn run() -> Result<(), Box<dyn Error>> {
             ref bind,
             pair,
             allow_manage,
+            no_pair_socket,
             tls,
         }) => {
             // The agent list and the history default under the state
@@ -323,13 +448,27 @@ fn run() -> Result<(), Box<dyn Error>> {
                 pair,
                 allow_manage,
                 tls,
+                !no_pair_socket,
             ))?;
+        }
+        Some(Command::Pair { hub, manage, json }) => pair_command(hub, manage, json)?,
+        Some(Command::Fingerprint { hub }) => {
+            let dir = ztop_core::paths::state_dir().ok_or("fingerprint: no home directory")?;
+            let dir = if hub { dir.join("hub") } else { dir };
+            let fingerprint = ztop_agent::tls::fingerprint_in(&dir).map_err(|error| {
+                format!(
+                    "no certificate in {}: {error}. Start the server with --tls once first",
+                    dir.display()
+                )
+            })?;
+            println!("{fingerprint}");
         }
         Some(Command::Connect {
             ref target,
             tls,
             ref pin,
             ref code,
+            ref code_file,
             once,
         }) => {
             // A remote view is observation-only for now: signals and
@@ -352,13 +491,23 @@ fn run() -> Result<(), Box<dyn Error>> {
                     .ok_or("connect: no home directory, so nowhere to save the host's trust")?;
                 let given_pin = pin.clone();
                 let saved = ztop_core::client::load_host_token(&dir, target);
-                let (pin_value, token) = match (&given_pin, code) {
+                let code = {
+                    use std::io::IsTerminal;
+                    let terminal = std::io::stdin().is_terminal();
+                    pairing_code(
+                        code.as_deref(),
+                        code_file.as_deref(),
+                        &mut std::io::stdin().lock(),
+                        terminal,
+                    )?
+                };
+                let (pin_value, token) = match (&given_pin, &code) {
                     (Some(pin), Some(code)) => {
                         let token = ztop_core::client::pair_with(target, pin, code)?;
                         ztop_core::client::save_host_token(&dir, target, pin, &token)?;
                         (pin.clone(), Some(token))
                     }
-                    (Some(pin), None) => (pin.clone(), saved.map(|(_, token)| token)),
+                    (Some(pin), None) => (pin.clone(), saved_token_for(pin, saved)),
                     (None, Some(_)) => {
                         return Err(
                             "connect: --code needs --pin: the agent prints it at startup".into(),
@@ -440,6 +589,7 @@ mod tests {
                 allow_control: false,
                 allow_manage: false,
                 no_advertise: false,
+                no_pair_socket: false,
                 tls: false
             })
         ));
@@ -463,9 +613,111 @@ mod tests {
                 bind: _,
                 pair: false,
                 allow_manage: false,
+                no_pair_socket: false,
                 tls: false
             })
         ));
+        // A service grants management to on-demand codes without --pair.
+        let cli =
+            Cli::try_parse_from(["ztop", "agent", "--tls", "--allow-manage"]).expect("parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Agent {
+                allow_manage: true,
+                pair: false,
+                ..
+            })
+        ));
+        let cli = Cli::try_parse_from(["ztop", "pair", "--hub", "--json"]).expect("parses");
+        assert!(matches!(
+            cli.command,
+            Some(Command::Pair {
+                hub: true,
+                manage: false,
+                json: true
+            })
+        ));
+    }
+
+    /// Regression (audit F-08): the code could only be given on the
+    /// command line, which every local user can read while `connect`
+    /// runs. `-` reads it from standard input, and `--code-file` from a
+    /// file.
+    #[test]
+    fn the_pairing_code_can_come_from_stdin_or_a_file() {
+        let mut stdin = std::io::Cursor::new(b"abcd2345\nrest\n".to_vec());
+        assert_eq!(
+            pairing_code(Some("-"), None, &mut stdin, false),
+            Ok(Some("abcd2345".to_string()))
+        );
+        let mut empty = std::io::Cursor::new(Vec::new());
+        assert!(pairing_code(Some("-"), None, &mut empty, false).is_err());
+        let file = std::env::temp_dir().join(format!("ztop-code-{}", std::process::id()));
+        std::fs::write(&file, "wxyz6789\n").expect("write");
+        let mut unused = std::io::Cursor::new(Vec::new());
+        assert_eq!(
+            pairing_code(None, Some(&file), &mut unused, false),
+            Ok(Some("wxyz6789".to_string()))
+        );
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(pairing_code(None, None, &mut unused, false), Ok(None));
+        let cli = Cli::try_parse_from([
+            "ztop",
+            "connect",
+            "--tls",
+            "--pin",
+            "SHA256:00",
+            "--code",
+            "-",
+            "host-b:7100",
+        ])
+        .expect("parses");
+        assert!(
+            matches!(cli.command, Some(Command::Connect { code: Some(ref code), .. }) if code == "-")
+        );
+        assert!(
+            Cli::try_parse_from([
+                "ztop",
+                "connect",
+                "--tls",
+                "--code",
+                "x",
+                "--code-file",
+                "f",
+                "host-b:7100",
+            ])
+            .is_err(),
+            "one source of code at a time"
+        );
+    }
+
+    /// Regression (audit F-20): a saved token was sent under a newly
+    /// typed pin, to whatever host answered with that certificate.
+    #[test]
+    fn a_saved_token_is_reused_only_under_its_own_pin() {
+        let pin_a = format!("SHA256:{}", "ab".repeat(32));
+        let pin_b = format!("SHA256:{}", "cd".repeat(32));
+        let saved = Some((pin_a.clone(), "token-a".to_string()));
+        assert_eq!(
+            saved_token_for(&pin_a, saved.clone()),
+            Some("token-a".to_string())
+        );
+        // The same pin in other letter case is the same pin.
+        let shouted = format!("SHA256:{}", "AB".repeat(32));
+        assert_eq!(
+            saved_token_for(&shouted, saved.clone()),
+            Some("token-a".to_string())
+        );
+        assert_eq!(saved_token_for(&pin_b, saved), None);
+        assert_eq!(saved_token_for(&pin_a, None), None);
+    }
+
+    /// Regression (audit F-30): `connect --once` printed the server's
+    /// strings raw, terminal escapes included.
+    #[test]
+    fn remote_strings_are_printed_without_control_characters() {
+        assert_eq!(printable("Linux 6.1\u{1b}[2J\r\n"), "Linux 6.1?[2J??");
+        assert_eq!(printable("macOS 15.1"), "macOS 15.1");
     }
 
     #[test]
