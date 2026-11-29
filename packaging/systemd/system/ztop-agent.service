@@ -8,8 +8,8 @@
 # It runs as the unprivileged `ztop` user (packaging/systemd/system/ztop.sysusers),
 # keeps its certificate and tokens in /var/lib/ztop, and serves TLS on 127.0.0.1
 # until /etc/default/ztop-agent names a wider address with --bind. It never pairs
-# and never allows control or token management: see packaging/README.md for how
-# to pair a client.
+# (no code at start and no pairing socket) and never allows control or token
+# management: see packaging/linux/README.server for how to pair a client.
 #
 # After= orders it behind a private network such as Tailscale when one is installed,
 # so the address it binds usually exists by then. If it doesn't yet, the bind fails
@@ -29,7 +29,7 @@ Group=ztop
 # The agent keeps its files in $XDG_CONFIG_HOME/ztop: /var/lib/ztop/ztop.
 Environment=HOME=/var/lib/ztop XDG_CONFIG_HOME=/var/lib/ztop
 EnvironmentFile=-/etc/default/ztop-agent
-ExecStart=/usr/bin/ztop agent --tls --no-advertise $ZTOP_AGENT_ARGS
+ExecStart=/usr/bin/ztop agent --tls --no-advertise --no-pair-socket $ZTOP_AGENT_ARGS
 Restart=always
 RestartSec=5
 StateDirectory=ztop

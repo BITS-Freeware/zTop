@@ -8,8 +8,17 @@ post_install() {
   echo "  on a server:  see /usr/share/doc/ztop/README.server"
 }
 
+post_upgrade() {
+  # A running system agent restarts onto the new binary, so a fix in an upgrade reaches the
+  # network-facing agent; one that isn't running stays off. A package can't restart a
+  # person's user service, so say so.
+  systemctl try-restart ztop-agent.service >/dev/null 2>&1 || true
+  echo "ztop is upgraded. If you run the user agent, restart it: systemctl --user restart ztop-agent"
+}
+
 pre_remove() {
-  # Removing the package stops the system agent and turns it off; an upgrade leaves it running.
+  # Removing the package stops the system agent and turns it off; an upgrade restarts it in
+  # post_upgrade.
   systemctl disable --now ztop-agent.service >/dev/null 2>&1 || true
 }
 

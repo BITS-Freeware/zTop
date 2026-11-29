@@ -122,7 +122,7 @@ impl Fleet {
         let empty = adw::StatusPage::builder()
             .icon_name("network-server-symbolic")
             .title("No Hosts Yet")
-            .description("Add a machine running ztop agent. A remote agent needs its TLS fingerprint and a pairing code, both printed when it starts with --tls --pair.")
+            .description("Add a machine running ztop agent. A remote agent needs its TLS fingerprint and a pairing code: run ztop pair on that machine to get both.")
             .child(&add_first)
             .build();
         let loading = adw::StatusPage::builder().title("Loading…").build();

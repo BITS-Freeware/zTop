@@ -16,7 +16,9 @@
 class Ztop < Formula
   desc "A lightweight system monitor for macOS and Linux"
   homepage "https://github.com/BITS-Freeware/zTop"
-  url "https://github.com/BITS-Freeware/zTop.git", tag: "v0.1.2"
+  url "https://github.com/BITS-Freeware/zTop.git",
+      tag:      "v0.1.2",
+      revision: "325b01e63646f60525c536710af86050a1aedcaa"
   version "0.1.2"
   license any_of: ["MIT", "Apache-2.0"]
 
@@ -29,6 +31,8 @@ class Ztop < Formula
   end
 
   service do
+    # v0.1.2 has no `ztop pair`, so the service still prints a code at
+    # start. Drop --pair when the formula moves to a release that has it.
     run [opt_bin/"ztop", "agent", "--tls", "--pair", "--no-advertise"]
     keep_alive true
     log_path var/"log/ztop-agent.log"

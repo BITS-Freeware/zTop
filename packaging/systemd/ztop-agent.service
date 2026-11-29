@@ -10,6 +10,8 @@
 # The service is read-only: it serves TLS and pairing but does not
 # pass --allow-control, so no client can signal or renice through it.
 # Add the flag first if you want control, and re-pair afterwards.
+# It prints no pairing code: run `ztop pair` when you pair a client,
+# and it asks this running agent for one (decision 0079).
 # Point ExecStart at wherever your package manager put ztop.
 
 [Unit]
@@ -18,7 +20,7 @@ Documentation=https://github.com/BITS-Freeware/zTop
 After=network.target
 
 [Service]
-ExecStart=/usr/local/bin/ztop agent --tls --pair
+ExecStart=/usr/local/bin/ztop agent --tls
 Restart=on-failure
 RestartSec=2
 

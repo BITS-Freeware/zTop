@@ -49,11 +49,13 @@ grep -qx /etc/default/ztop-agent <<<"$CONFFILES" \
 mkdir -p "$WORK/extract"; dpkg-deb -x "$DEB" "$WORK/extract"
 grep -q '^ExecStart=/usr/bin/ztop agent ' "$WORK/extract/usr/lib/systemd/user/ztop-agent.service" \
   || fail "the packaged agent unit doesn't start /usr/bin/ztop"
-grep '^ExecStart=' "$WORK/extract/usr/lib/systemd/user/ztop-agent.service" | grep -q -- '--allow-control' \
-  && fail "the packaged agent unit allows control; it must be read-only"
+grep '^ExecStart=' "$WORK/extract/usr/lib/systemd/user/ztop-agent.service" | grep -qE -- '--allow-control|--pair( |$)' \
+  && fail "the packaged agent unit allows control or prints a pairing code; it must be read-only and pair through ztop pair"
 SYSTEM_UNIT="$WORK/extract/usr/lib/systemd/system/ztop-agent.service"
 grep -qx 'User=ztop' "$SYSTEM_UNIT" || fail "the system agent unit doesn't run as the ztop user"
 grep -q '^ExecStart=/usr/bin/ztop agent --tls ' "$SYSTEM_UNIT" || fail "the system agent unit doesn't serve TLS"
+grep '^ExecStart=' "$SYSTEM_UNIT" | grep -q -- '--no-pair-socket' \
+  || fail "the system agent unit listens for pairing requests; it must never pair"
 grep '^ExecStart=' "$SYSTEM_UNIT" | grep -qE -- '--allow-control|--allow-manage|--pair' \
   && fail "the system agent unit pairs or grants control or management; it must be read-only and never pair"
 grep -qE '^ZTOP_AGENT_ARGS=.*--(allow-control|allow-manage|pair)' "$WORK/extract/etc/default/ztop-agent" \
@@ -97,7 +99,13 @@ getent passwd ztop | grep -q ':/usr/sbin/nologin$' || fail "the install didn't c
 if command -v systemd-analyze >/dev/null 2>&1; then
   systemd-analyze verify /usr/lib/systemd/system/ztop-agent.service || fail "systemd rejects the system agent unit"
 fi
+# Watch the process list while the helper runs: the code must never be on a command line.
+( while :; do ps -eo args= 2>/dev/null | grep -E -- '--code [^-]' | grep -v grep; sleep 0.05; done ) \
+  >"$WORK/argv.log" 2>/dev/null &
+WATCH=$!
 PAIRED="$(/usr/lib/ztop/pair-system-agent --port 7199)"
+kill "$WATCH" 2>/dev/null || true; wait "$WATCH" 2>/dev/null || true
+[ -s "$WORK/argv.log" ] && fail "a pairing code showed on a command line: $(head -1 "$WORK/argv.log")"
 PIN="$(sed -n 's/.*"pin":"\(SHA256:[0-9a-f]\{64\}\)".*/\1/p' <<<"$PAIRED")"
 TOKEN="$(sed -n 's/.*"token":"\([0-9a-f]\{16,\}\)".*/\1/p' <<<"$PAIRED")"
 [ -n "$PIN" ] && [ -n "$TOKEN" ] || fail "the pairing helper printed no pin and token"
@@ -106,11 +114,12 @@ TOKEN="$(sed -n 's/.*"token":"\([0-9a-f]\{16,\}\)".*/\1/p' <<<"$PAIRED")"
 grep -q "$TOKEN" /var/lib/ztop/ztop/tokens.json && fail "the tokens file holds the raw token, not its hash"
 # Run the agent the way the unit does (CI containers have no systemd).
 runuser -u ztop -- env HOME=/var/lib/ztop XDG_CONFIG_HOME=/var/lib/ztop \
-  /usr/bin/ztop agent --tls --no-advertise --bind 127.0.0.1 --port 7198 >"$WORK/system-agent.log" 2>&1 &
+  /usr/bin/ztop agent --tls --no-advertise --no-pair-socket --bind 127.0.0.1 --port 7198 >"$WORK/system-agent.log" 2>&1 &
 SYSTEM_AGENT=$!
 for _ in $(seq 1 50); do curl -ksf https://127.0.0.1:7198/healthz >/dev/null 2>&1 && break; sleep 0.1; done
 grep -q "TLS fingerprint: $PIN" "$WORK/system-agent.log" || fail "the system agent's certificate isn't the one that was paired"
 grep -q 'Pairing code' "$WORK/system-agent.log" && fail "the system agent printed a pairing code"
+[ -e /var/lib/ztop/ztop/pair.sock ] && fail "the system agent listens for pairing requests"
 [ "$(curl -ks -o /dev/null -w '%{http_code}' https://127.0.0.1:7198/v1/snapshot)" = 401 ] \
   || fail "the system agent served a snapshot without a token"
 [ "$(curl -ks -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $TOKEN" https://127.0.0.1:7198/v1/snapshot)" = 200 ] \

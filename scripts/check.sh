@@ -60,6 +60,13 @@ run packaging sh -c '
         echo "the systemd service must not allow control by default"
         exit 1
     fi
+    # The user services print no pairing code into their logs: a client
+    # pairs through `ztop pair` (decision 0079).
+    if grep -q "<string>--pair</string>" packaging/launchd/com.ztop.agent.plist \
+        || grep -qE "^ExecStart=.*--pair( |$)" packaging/systemd/ztop-agent.service; then
+        echo "the user services must not print a pairing code at start"
+        exit 1
+    fi
     # The Homebrew formula: syntax where ruby exists, and the shipped
     # service is read-only.
     if command -v ruby >/dev/null 2>&1; then
@@ -74,10 +81,21 @@ run packaging sh -c '
     test -f packaging/systemd/system/ztop-agent.service
     grep -qx "User=ztop" packaging/systemd/system/ztop-agent.service
     grep -q "^ExecStart=/usr/bin/ztop agent --tls " packaging/systemd/system/ztop-agent.service
-    if grep "^ExecStart=" packaging/systemd/system/ztop-agent.service | grep -qE -- "--allow-control|--allow-manage|--pair"; then
+    if grep "^ExecStart=" packaging/systemd/system/ztop-agent.service | grep -qE -- "--allow-control|--allow-manage|--pair( |$)"; then
         echo "the system service must be read-only and never pair"
         exit 1
     fi
+    grep "^ExecStart=" packaging/systemd/system/ztop-agent.service | grep -q -- "--no-pair-socket"
+    # The server pairing helper hands the code over on standard input,
+    # never on a command line (audit F-08).
+    grep -q -- "--code - " packaging/linux/pair-system-agent
+    if grep -qE -- "--code \"?\\$" packaging/linux/pair-system-agent; then
+        echo "the pairing helper must not pass the code on a command line"
+        exit 1
+    fi
+    # An upgrade restarts a running system agent onto the new binary.
+    grep -q "try-restart ztop-agent.service" packaging/linux/debian/postinst
+    grep -q "^post_upgrade()" packaging/arch/ztop-monitor/ztop-monitor.install
     if grep -qE "^ZTOP_AGENT_ARGS=.*--(allow-control|allow-manage|pair)" packaging/systemd/system/ztop-agent.default; then
         echo "the system service options must not pair or grant rights"
         exit 1

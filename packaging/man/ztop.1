@@ -30,6 +30,20 @@ Record this host's raw inputs as a fixture for collector tests.
 .TP
 .B replay
 Render one TUI frame from a recorded fixture.
+.TP
+.B pair
+Ask this user's running agent (or, with
+.BR \-\-hub ,
+hub) for a pairing code, and print it with the TLS fingerprint.
+.B \-\-manage
+asks for a code that also grants token management;
+.B \-\-json
+prints one line of JSON.
+.TP
+.B fingerprint
+Print the TLS fingerprint of this user's agent (or, with
+.BR \-\-hub ,
+hub) from its certificate.
 .SH AGENT OPTIONS
 .TP
 .BI \-\-port " PORT"
@@ -45,21 +59,31 @@ requires
 Serve HTTPS with a self-signed certificate and require tokens.
 .TP
 .B \-\-pair
-Show a pairing code a client can trade for a token. The code is eight
-characters, valid for five minutes, and burned by five wrong guesses.
+Print a pairing code at start. A service should leave this out, so no
+code reaches its log: run
+.B ztop pair
+when you pair a client. A code is eight characters, valid for five
+minutes, and burned by five wrong guesses.
 .TP
 .B \-\-allow\-control
 Let paired tokens send signals and renice processes. Off by default.
 .TP
 .B \-\-allow\-manage
-Let the token paired with
+Let a code grant token management: the code
 .B \-\-pair
-list and revoke tokens. Off by default; pair only your own client with it.
+prints, or one from
+.BR "ztop pair \-\-manage" .
+Off by default; pair only your own client with it.
 .TP
 .B \-\-no\-advertise
 Skip the Bonjour advertisement that
 .B \-\-tls
 turns on.
+.TP
+.B \-\-no\-pair\-socket
+Hand out no codes once started:
+.B ztop pair
+gets no answer from this agent.
 .SH HUB OPTIONS
 .TP
 .BI \-\-port " PORT"
@@ -78,12 +102,19 @@ Where the history lives (SQLite); default under the state directory.
 The address to bind to (default: 127.0.0.1).
 .TP
 .B \-\-pair
-Print a pairing code so a client can pair with the hub.
+Print a pairing code at start. A service should leave this out and use
+.B ztop pair \-\-hub
+instead.
 .TP
 .B \-\-allow\-manage
-Let the token paired with
+Let a code grant hub token management: the code
 .B \-\-pair
-list and revoke hub tokens. Off by default.
+prints, or one from
+.BR "ztop pair \-\-hub \-\-manage" .
+Off by default.
+.TP
+.B \-\-no\-pair\-socket
+Hand out no codes once started.
 .TP
 .B \-\-tls
 Serve HTTPS with a self-signed certificate and enforce tokens.
@@ -104,6 +135,14 @@ The certificate fingerprint, exactly as the agent printed it:
 .BI \-\-code " CODE"
 The pairing code, traded once for a token and then saved under the state
 directory for this host.
+.B \-\-code \-
+reads it from standard input, or asks for it on a terminal, so it never
+shows in the process list other users can read. A token is reused only
+with the pin it was saved under.
+.TP
+.BI \-\-code\-file " FILE"
+Read the pairing code from the first line of
+.IR FILE .
 .TP
 .B \-\-once
 Read one sample, print a one-line summary, and exit: the non-interactive
@@ -114,16 +153,17 @@ client for scripts and CI pairing checks.
 State directory (tokens, hub history). Honors
 .BR $XDG_CONFIG_HOME .
 .SH EXAMPLES
-Run the agent with TLS and pairing:
+Run the agent with TLS, then ask it for a pairing code:
 .PP
 .nf
-$ ztop agent \-\-tls \-\-pair
+$ ztop agent \-\-tls &
+$ ztop pair
 .fi
 .PP
-Pair a client and open the TUI:
+Pair a client and open the TUI; it asks for the code:
 .PP
 .nf
-$ ztop connect \-\-tls \-\-pin SHA256:... \-\-code ABCDEF 127.0.0.1:7100
+$ ztop connect \-\-tls \-\-pin SHA256:... \-\-code \- 127.0.0.1:7100
 .fi
 .SH AUTHOR
 The zTop maintainers. Report bugs at

@@ -125,7 +125,7 @@ pub fn add_host(fleet: &Rc<Fleet>) {
 
     let connection = adw::PreferencesGroup::builder()
         .title("Connection")
-        .description("Run ztop agent --tls --pair on the host: it prints the fingerprint and a pairing code. A plain agent on this machine needs neither.")
+        .description("Run ztop pair on the host, as the user its agent runs as: it prints the fingerprint and a pairing code. A plain agent on this machine needs neither.")
         .build();
     for row in [&name, &host, &port] {
         connection.add(row);
@@ -259,7 +259,7 @@ pub fn pair_host(fleet: &Rc<Fleet>, id: &str) {
         .build();
     let dialog = adw::AlertDialog::new(
         Some(&format!("Pair with {}", record.name)),
-        Some("Start the agent with --pair (or restart it) and enter the code it prints."),
+        Some("Run ztop pair on the host for a new code and enter it."),
     );
     dialog.add_response("cancel", "Cancel");
     dialog.add_response("pair", "Pair");

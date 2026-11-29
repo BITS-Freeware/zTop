@@ -34,7 +34,7 @@ when it installs.
 The agent is a user service that stays off until you turn it on:
 
     systemctl --user enable --now ztop-agent
-    journalctl --user -u ztop-agent    # the pairing code and TLS fingerprint
+    ztop pair    # a pairing code and the TLS fingerprint, for one client
 
 The shipped unit listens on 127.0.0.1 only, so on its own it serves this
 machine and nothing else. To serve the network, override its command
@@ -42,11 +42,11 @@ line with a drop-in (`systemctl --user edit ztop-agent`):
 
     [Service]
     ExecStart=
-    ExecStart=/usr/bin/ztop agent --tls --pair --bind 0.0.0.0
+    ExecStart=/usr/bin/ztop agent --tls --bind 0.0.0.0
 
 then `systemctl --user restart ztop-agent`. TLS and pairing guard every
-connection either way; a client needs the pairing code, valid for five
-minutes, and should check the fingerprint.
+connection either way; a client needs a pairing code from `ztop pair`,
+valid for five minutes, and should check the fingerprint.
 
 The agent keeps running only while you are logged in. To keep it
 running after you log out, and from boot, run

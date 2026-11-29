@@ -44,7 +44,8 @@ trap cleanup EXIT
 # Root opens the output file (mode 0600, owned by root), so the agent judges it private and
 # prints the code there; nobody but root can read it.
 runuser -u ztop -- env HOME="$STATE" XDG_CONFIG_HOME="$STATE" \
-  "$ZTOP" agent --tls --pair --no-advertise --bind 127.0.0.1 --port "$PORT" >"$WORK/agent.out" 2>&1 &
+  "$ZTOP" agent --tls --pair --no-advertise --no-pair-socket --bind 127.0.0.1 --port "$PORT" \
+  >"$WORK/agent.out" 2>&1 &
 AGENT=$!
 
 CODE=""; PIN=""
@@ -62,10 +63,15 @@ if [ -z "$CODE" ] || [ -z "$PIN" ]; then
 fi
 
 # The client side: a throwaway state directory, so the token lands in a file this script reads
-# and then deletes.
+# and then deletes. The code goes in on standard input, never on a command line, where every
+# local user could read it.
 mkdir -p "$WORK/client"
-HOME="$WORK/client" XDG_CONFIG_HOME="$WORK/client" \
-  "$ZTOP" connect --tls --pin "$PIN" --code "$CODE" "127.0.0.1:$PORT" --once >/dev/null
+if ! printf '%s\n' "$CODE" | HOME="$WORK/client" XDG_CONFIG_HOME="$WORK/client" \
+  "$ZTOP" connect --tls --pin "$PIN" --code - "127.0.0.1:$PORT" --once >/dev/null; then
+  echo "Pairing failed. Someone else on this machine may have used the code first: list the" >&2
+  echo "system agent's tokens (/var/lib/ztop/ztop/tokens.json) and remove any you don't know." >&2
+  exit 1
+fi
 TOKEN="$(sed -n 's/^ *"token": "\([0-9a-f]*\)".*/\1/p' "$WORK/client/ztop/hosts/127.0.0.1_$PORT.json")"
 [ -n "$TOKEN" ] || { echo "Pairing succeeded but no token was saved." >&2; exit 1; }
 

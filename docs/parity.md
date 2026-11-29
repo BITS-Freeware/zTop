@@ -365,11 +365,12 @@ Check an item only when it works and a test or a recorded check shows it. Add th
 - [x] launchd and systemd services
   - `packaging/launchd/com.ztop.agent.plist` and
     `packaging/systemd/ztop-agent.service` run the agent as a
-    read-only user service (`agent --tls --pair`, no control), with
-    install/stop instructions and the first-start log locations in
+    read-only user service (`agent --tls`, no control, no code printed
+    at start: a client pairs through `ztop pair`, decision 0079), with
+    install/stop instructions and the log locations in
     `packaging/README.md`. Recorded check: the packaging stage in
     `scripts/check.sh` verifies both files carry their required keys,
-    refuses `--allow-control` in either shipped file, and
+    refuses `--allow-control` and `--pair` in either shipped file, and
     `plutil -lint` passes on the plist (macOS).
 
 ## App
