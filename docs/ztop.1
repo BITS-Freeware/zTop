@@ -182,9 +182,15 @@ which is how the app finds fleet members; pass
 .B \-\-no\-advertise
 to stay silent.
 .TP
-.B ztop agent \-\-tls \-\-pair \-\-allow\-control
-Serve the same protocol over TLS, print a pairing code, and let
-tokens paired from this agent send signals and renice here. Without
+.B ztop agent \-\-tls \-\-allow\-control
+Serve the same protocol over TLS and let tokens paired from this agent
+send signals and renice here. The agent prints no pairing code: run
+.B ztop pair
+as the same user when a client should pair, and it asks the running
+agent for a code over a socket in the agent's private state directory
+and prints the code and the TLS fingerprint
+.RB ( \-\-pair
+still prints one at start, for a run by hand). Without
 .B \-\-allow\-control
 an agent is read\-only to every client, however it was started;
 control requests also need TLS, so a plain (non\-TLS) agent never
@@ -196,25 +202,27 @@ The same keys and screens work, including signals and renice when the
 remote agent allows control and the token carries the right; a
 refusal is reported in the status line like a local failure.
 .TP
-.B ztop connect \-\-tls \-\-pin \fIPIN\fP \-\-code \fICODE\fP 127.0.0.1:7100
+.B ztop connect \-\-tls \-\-pin \fIPIN\fP \-\-code \- 127.0.0.1:7100
 Talk to a TLS agent: the pin is the
 .B SHA256:\fIfingerprint\fP
-the agent printed at startup, and the code is the pairing code it
-printed with
-.BR \-\-pair .
-The first connect pairs and saves the token (and the pin) for that
-host under the user's state directory; later connects reuse it, so
+.B ztop pair
+printed, and
+.B \-\-code \-
+asks for the pairing code (or reads it from standard input), so the
+code never shows in the process list. The first connect pairs and
+saves the token (and the pin) for that host under the user's state
+directory; later connects reuse it under the same pin, so
 .B \-\-tls \-\-pin \fIPIN\fP
 (or just
 .B \-\-tls
-) is enough afterwards. A wrong pin fails the handshake rather than
+) is enough afterwards. A different pin never gets the saved token. A wrong pin fails the handshake rather than
 falling back, and a 401 asks to pair with
 .BR \-\-code .
 Without
 .BR \-\-tls ,
 connect stays plaintext, for loopback or an SSH tunnel.
 .TP
-.B ztop hub \-\-pair
+.B ztop hub
 Serve the fleet hub on loopback port 7101. The hub polls the agents
 listed in \fIhub/agents.json\fP, files every sample in
 \fIhub/history.db\fP, and answers the same protocol an agent answers,
@@ -223,7 +231,7 @@ and a
 .B ?host=\fIname\fP
 selector on snapshot and history so one client reads one machine or
 the whole fleet. Clients pair with the hub exactly as with an agent
-(\fB\-\-pair\fP prints the code); the hub's own tokens gate its reads,
+(\fBztop pair \-\-hub\fP prints a code); the hub's own tokens gate its reads,
 while its connections to the agents are configured in \fIagents.json\fP.
 A
 .B \-\-bind

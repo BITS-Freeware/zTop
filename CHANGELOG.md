@@ -14,6 +14,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `RemoteCollector::history` in `ztop-core` reads an agent's or hub's `/v1/history`.
 - **zTop for Linux, hubs, discovery and alerts:** add a hub and every machine it watches gets a card read through it; the add-host dialog lists agents found over Bonjour; alert rules (CPU, memory, load, disk, unreachable) notify on the desktop (decision 0075). `ztop-core` gains `RemoteCollector::through_hub` and `hub_hosts`.
 - **zTop for Linux, processes:** the detail page lists the host's processes with search and sort, and sends signals from the target's own catalog, KILL behind a confirmation (decision 0067). `RemoteCollector::signal_catalog` in `ztop-core` reads `GET /v1/control`.
+- **`ztop pair`** asks this user's running agent (or, with `--hub`, hub) for a pairing code over a private socket and prints it with the TLS fingerprint; `--manage` asks for a token-management code, `--json` prints JSON. `ztop fingerprint` prints the fingerprint alone. `--no-pair-socket` turns the socket off (decision 0079).
+- `ztop connect --code -` reads the pairing code from standard input or a prompt, and `--code-file` from a file.
+- `collector::Background` in `ztop-core` runs a collector on its own thread; `Collector` gains `begin_sample`, `ready_sample`, `want_threads`, `want_processes_every` and `is_local`.
+- `build-apt-repo.sh --valid-days N` writes `Valid-Until` into the signed index.
+- A weekly CI run checks both lockfiles against the RustSec advisory database.
+
+### Changed
+
+- The user services (systemd, launchd) no longer pass `--pair`, so no pairing code is printed into their logs; pair a client with `ztop pair`. `--allow-manage` no longer needs `--pair` (decision 0079).
+- Thread rows are served only to a client that asks with `?threads=1`, and read only while one does; the process list refreshes every five seconds while nobody reads it.
+- A package upgrade restarts a running system agent onto the new binary.
+- The procs and Tasks counts in the terminal UI leave thread rows out; CPU meters wrap at 16 cores a row.
 
 ### Security
 
@@ -24,6 +36,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The TLS key, the state directory and the hub's history database are private (0600 and 0700) from the moment they exist; the tokens file is written atomically, and a corrupt one is moved aside loudly instead of silently disabling persistence.
 - The hub's bundled SQLite moves past RUSTSEC-2026-0459 (sqlx 0.9), and CI now checks advisories.
 - `url` moves to 2.5.9 (and `form_urlencoded` to 1.2.3), past RUSTSEC-2026-0592.
+- Every write to a client must make progress within 30 seconds, one client address may hold 32 of the 256 connections, WebSocket sends have a deadline, and a history answer keeps its slot until it is sent (decision 0079).
+- Remote control refuses thread ids, and the desktop app no longer lists threads as processes.
+- Wrong pairing-code guesses are spaced per client address; a log other users could read gets no pairing code.
+- A saved token is sent only under the pin it was saved with; token files are replaced through a new 0600 file; name lookups run inside the connect deadline.
+- The pairing helper for the system agent hands the code over on standard input.
+- In a remote view the terminal UI no longer reads this machine's environment, open files or syscalls for a remote pid; tags end with their process.
+- The hub bounds history answers, logs failed inserts, refuses oversized samples, and requires a private agents file when it holds tokens.
+- The desktop app's recorded-run hooks exist only in debug builds; a token left in a file moves into the keyring.
+- `ztop capture` writes its files with mode 0600. CI keeps no checkout credentials, pins its nightly, `cargo-fuzz` and container images, and the fixture workflow no longer pushes.
 
 ### Fixed
 
@@ -36,6 +57,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The hub's windows, pruning and latest sample go by the hub's own clock.
 - The live Linux collector reads only the sensor and battery files it uses.
 - A failed mDNS start no longer crashes the agent.
+- A process whose name or command line is not UTF-8 is listed; kernel threads are found by their flag; rows of processes that exit mid-scan are dropped; Linux shows user names; the page size comes from the kernel (decision 0079).
+- A sampler panic ends the agent so its service manager restarts it.
+- Steady typing no longer holds off the terminal UI's samples, and a remote agent that stops answering no longer freezes its keys.
+- The tree view handles any depth and parent cycles; a malformed config file is kept as `config.json.bak`.
+- `connect --once` prints server strings without control characters; the desktop charts ignore a sample stamped far in the future.
+- macOS: an oversized SMC key is refused, IOKit handles are released, and open-file records are read aligned.
 
 ## [0.1.2] - 2026-11-19
 
