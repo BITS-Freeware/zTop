@@ -9,6 +9,7 @@
 //! be listed and revoked by a token holding the `manage` right.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,8 +28,11 @@ pub const CODE_LENGTH: usize = 8;
 /// burns it, so a guessing client gets five tries per printed code.
 pub const MAX_WRONG_GUESSES: u32 = 5;
 
-/// The least time between a wrong guess and the next attempt; an
-/// attempt sooner is refused without being counted.
+/// The least time between a wrong guess and the next attempt from the
+/// same peer; an attempt sooner is refused without being counted. The
+/// spacing is kept per peer (audit F-19), so a stranger's guesses
+/// cannot hold the person with the real code at "too soon"; the wrong
+/// guesses still count against the one code together.
 pub const GUESS_SPACING: Duration = Duration::from_secs(1);
 
 /// The right to list and revoke tokens.
@@ -99,8 +103,10 @@ pub struct Auth {
     tokens: HashMap<String, TokenRecord>,
     /// The one pending pairing code, if any.
     pending: Option<Pending>,
-    /// When the last wrong guess came (unix ms), for the spacing rule.
-    last_wrong_ms: Option<u64>,
+    /// When each peer's last wrong guess came (unix ms), for the
+    /// spacing rule; `None` is a peer with no address. Entries older
+    /// than the spacing are dropped as new ones arrive.
+    last_wrong_ms: HashMap<Option<IpAddr>, u64>,
 }
 
 impl Auth {
@@ -123,7 +129,7 @@ impl Auth {
             path: Some(path.clone()),
             tokens: HashMap::new(),
             pending: None,
-            last_wrong_ms: None,
+            last_wrong_ms: HashMap::new(),
         };
         match auth.reload() {
             Ok(()) => Ok(auth),
@@ -225,7 +231,7 @@ impl Auth {
             rights,
             wrong: 0,
         });
-        self.last_wrong_ms = None;
+        self.last_wrong_ms.clear();
         Ok(self.pending.as_ref().expect("just set").code.clone())
     }
 
@@ -238,8 +244,37 @@ impl Auth {
     /// [`MAX_WRONG_GUESSES`]th wrong guess burns the code, and the
     /// person at the machine starts a new pairing.
     pub fn pair(&mut self, code: &str, now_ms: u64) -> Result<String, AuthError> {
-        if let Some(last) = self.last_wrong_ms
-            && now_ms < last.saturating_add(GUESS_SPACING.as_millis() as u64)
+        self.pair_from(code, now_ms, None)
+    }
+
+    /// [`Auth::pair`] for a guess from `peer`, whose spacing is its own.
+    /// An IPv6 peer is spaced by its /64, as the server counts it.
+    pub fn pair_from(
+        &mut self,
+        code: &str,
+        now_ms: u64,
+        peer: Option<IpAddr>,
+    ) -> Result<String, AuthError> {
+        self.pair_as(code, now_ms, peer, false)
+            .map(|(token, _)| token)
+    }
+
+    /// [`Auth::pair_from`] that can ask for less: with `read_only` the
+    /// token may only read, whatever the code would grant. A client
+    /// that pairs for someone else (the app pairing its hub) asks so,
+    /// and the hub never holds a token that could signal a process.
+    /// Gives the token and the rights it carries.
+    pub fn pair_as(
+        &mut self,
+        code: &str,
+        now_ms: u64,
+        peer: Option<IpAddr>,
+        read_only: bool,
+    ) -> Result<(String, Vec<String>), AuthError> {
+        let peer = peer.map(crate::serving::peer_block);
+        let spacing = GUESS_SPACING.as_millis() as u64;
+        if let Some(last) = self.last_wrong_ms.get(&peer)
+            && now_ms < last.saturating_add(spacing)
         {
             return Err(AuthError::TooSoon);
         }
@@ -247,7 +282,9 @@ impl Auth {
             pending.expires_ms > now_ms && same_code(pending.code.as_bytes(), code.as_bytes())
         });
         if !matches {
-            self.last_wrong_ms = Some(now_ms);
+            self.last_wrong_ms
+                .retain(|_, at| now_ms < at.saturating_add(spacing));
+            self.last_wrong_ms.insert(peer, now_ms);
             if let Some(pending) = &mut self.pending {
                 pending.wrong += 1;
                 if pending.wrong >= MAX_WRONG_GUESSES || pending.expires_ms <= now_ms {
@@ -262,16 +299,21 @@ impl Auth {
             .map_err(|_| AuthError::Io(std::io::Error::other("no randomness for the token")))?;
         let token = hex(&bytes);
         let hash = hex(&Sha256::digest(token.as_bytes()));
+        let rights = if read_only {
+            default_rights()
+        } else {
+            pending.rights
+        };
         let record = TokenRecord {
             hash: hash.clone(),
             id: hash[..8].to_string(),
             label: pending.label,
             created_ms: now_ms,
-            rights: pending.rights,
+            rights: rights.clone(),
         };
         self.tokens.insert(hash, record);
         self.save();
-        Ok(token)
+        Ok((token, rights))
     }
 
     /// The pending pairing code, if one is live. Read-only: the person
@@ -474,6 +516,87 @@ mod tests {
         ));
         let later = NOW + GUESS_SPACING.as_millis() as u64;
         assert!(auth.pair(&code, later).is_ok());
+    }
+
+    /// A client pairing on someone else's behalf (the app pairing its
+    /// hub) asks for read only, and gets read only even from a code
+    /// that grants control and management.
+    #[test]
+    fn a_read_only_pairing_drops_the_code_s_other_rights() {
+        let mut auth = Auth::in_memory();
+        let wide = vec![
+            "read".to_string(),
+            "control".to_string(),
+            RIGHT_MANAGE.to_string(),
+        ];
+        let code = auth
+            .start_pairing("app".into(), NOW, wide.clone())
+            .expect("code");
+        let (token, rights) = auth
+            .pair_as(&code, NOW, None, true)
+            .expect("the code pairs");
+        assert_eq!(rights, vec!["read".to_string()]);
+        assert!(auth.check(&token));
+        assert!(!auth.can_control(&token));
+        assert!(!auth.can_manage(&token));
+
+        let code = auth
+            .start_pairing("app".into(), NOW, wide.clone())
+            .expect("code");
+        let (token, rights) = auth
+            .pair_as(&code, NOW, None, false)
+            .expect("the code pairs");
+        assert_eq!(rights, wide, "without the ask, the code's rights stand");
+        assert!(auth.can_control(&token));
+    }
+
+    /// Regression (audit F-19): the spacing was global, so a stranger
+    /// guessing once a second held the person with the real code at
+    /// "too soon". Each peer is spaced on its own now, and the wrong
+    /// guesses still burn the one code together.
+    #[test]
+    fn spacing_is_per_peer_and_the_burn_is_shared() {
+        let stranger: IpAddr = "198.51.100.7".parse().expect("address");
+        let owner: IpAddr = "192.0.2.10".parse().expect("address");
+        let mut auth = Auth::in_memory();
+        let code = auth
+            .start_pairing("app".into(), NOW, vec!["read".to_string()])
+            .expect("code");
+        assert!(matches!(
+            auth.pair_from("wrongcode", NOW, Some(stranger)),
+            Err(AuthError::BadCode)
+        ));
+        assert!(matches!(
+            auth.pair_from("wrongcode", NOW + 10, Some(stranger)),
+            Err(AuthError::TooSoon)
+        ));
+        let token = auth
+            .pair_from(&code, NOW + 20, Some(owner))
+            .expect("the owner is not held back by the stranger");
+        assert!(auth.check(&token));
+
+        // Five wrong guesses from five peers still burn a code.
+        let code = auth
+            .start_pairing("app".into(), NOW, vec!["read".to_string()])
+            .expect("code");
+        for peer in 1..=MAX_WRONG_GUESSES {
+            let address: IpAddr = format!("198.51.100.{peer}").parse().expect("address");
+            let _ = auth.pair_from("wrongcode", NOW + u64::from(peer), Some(address));
+        }
+        assert!(matches!(
+            auth.pair_from(&code, NOW + 100, Some(owner)),
+            Err(AuthError::BadCode)
+        ));
+        // A /64 is one peer.
+        let a: IpAddr = "2001:db8::1".parse().expect("address");
+        let b: IpAddr = "2001:db8::2".parse().expect("address");
+        auth.start_pairing("app".into(), NOW, vec!["read".to_string()])
+            .expect("code");
+        let _ = auth.pair_from("wrongcode", NOW, Some(a));
+        assert!(matches!(
+            auth.pair_from("wrongcode", NOW + 5, Some(b)),
+            Err(AuthError::TooSoon)
+        ));
     }
 
     #[test]

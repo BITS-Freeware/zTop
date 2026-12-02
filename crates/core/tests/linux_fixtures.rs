@@ -441,7 +441,7 @@ fn fields_match_the_recording_for_each_arch() {
 
 /// Threads, kernel threads and CPU frequencies, re-derived from the
 /// recording: the loadavg scheduling-entity total, the processes whose
-/// recorded parent is 0 or 2, and one entry per `cpuinfo` processor
+/// recorded `stat` flags mark a kernel thread, and one entry per `cpuinfo` processor
 /// block with the recorded `cpu MHz` values in order.
 #[test]
 fn thread_and_frequency_fields_match_the_recording() {
@@ -458,6 +458,9 @@ fn thread_and_frequency_fields_match_the_recording() {
             "{name}: threads are the loadavg scheduling-entity total"
         );
 
+        // Kernel threads carry PF_KTHREAD (0x00200000) in `stat` field
+        // 9; a process without a recorded `stat` counts when it is
+        // kthreadd (pid 2) or one of its children.
         let kernel_threads: f64 = std::fs::read_dir(dir.join("data"))
             .unwrap()
             .filter_map(|entry| entry.ok())
@@ -466,16 +469,27 @@ fn thread_and_frequency_fields_match_the_recording() {
             .filter_map(|rest| rest.strip_suffix("-status").map(|pid| pid.to_string()))
             .filter_map(|pid| pid.parse::<u32>().ok())
             .filter(|pid| {
-                let status = data(&dir, &format!("proc-{pid}-status"));
-                status_field(&status, "PPid")
-                    .and_then(|value| value.parse::<u32>().ok())
-                    .is_some_and(|parent| parent == 0 || parent == 2)
+                let stat_path = dir.join("data").join(format!("proc-{pid}-stat"));
+                match std::fs::read_to_string(stat_path) {
+                    Ok(stat) => {
+                        let after = &stat[stat.rfind(')').unwrap() + 1..];
+                        let flags: u64 = after.split_whitespace().nth(6).unwrap().parse().unwrap();
+                        flags & 0x0020_0000 != 0
+                    }
+                    Err(_) => {
+                        let status = data(&dir, &format!("proc-{pid}-status"));
+                        *pid == 2
+                            || status_field(&status, "PPid")
+                                .and_then(|value| value.parse::<u32>().ok())
+                                == Some(2)
+                    }
+                }
             })
             .count() as f64;
         assert_eq!(
             sample.kernel_threads,
             Metric::available(kernel_threads, Unit::Count),
-            "{name}: kernel threads are the processes with parent 0 or 2"
+            "{name}: kernel threads are the processes the kernel flags as its own"
         );
 
         let cpuinfo = data(&dir, "proc-cpuinfo");

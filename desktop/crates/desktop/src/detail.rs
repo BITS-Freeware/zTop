@@ -267,6 +267,7 @@ fn draw_cores(area: &gtk::DrawingArea, cr: &cairo::Context, width: i32, height: 
 pub struct Detail {
     pub id: String,
     pub page: adw::NavigationPage,
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // used by the debug-only hooks
     scroller: gtk::ScrolledWindow,
     title: adw::WindowTitle,
     status: gtk::Label,
@@ -414,6 +415,7 @@ impl Detail {
 
     /// Scrolls the page so the process table is at the top, for a
     /// recorded run of it.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // used by the debug-only hooks
     pub fn scroll_to_processes(&self) {
         let Some(content) = self.scroller.child() else {
             return;
@@ -430,11 +432,13 @@ impl Detail {
     }
 
     /// The number of samples held, for the recorded-run report.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // used by the debug-only hooks
     pub fn samples(&self) -> usize {
         self.history.borrow().len()
     }
 
     /// The sections with something to show, for the recorded-run report.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // used by the debug-only hooks
     pub fn visible_sections(&self) -> Vec<String> {
         let mut names: Vec<String> = [
             &self.cpu,

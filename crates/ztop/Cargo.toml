@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 clap = { workspace = true }
+serde_json = { workspace = true }
 tokio = { workspace = true }
 ztop-agent = { path = "../agent", version = "0.1.2" }
 ztop-core = { path = "../core", version = "0.1.2" }

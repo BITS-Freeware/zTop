@@ -12,6 +12,11 @@ use ztop_core::model::Sample;
 /// How far back the detail page looks.
 pub const WINDOW_SECONDS: u64 = 15 * 60;
 
+/// How far past this machine's clock a sample's timestamp may be. One
+/// stamped far in the future became the newest sample, pushed every
+/// real one out of the window and left the charts blank (audit F-30).
+pub const MAX_AHEAD_SECONDS: u64 = 10 * 60;
+
 /// One line on a chart: `(seconds before the newest sample, value)`,
 /// oldest first. Gaps (a sample without the figure) are left out.
 pub type Points = Vec<(f64, f64)>;
@@ -39,7 +44,19 @@ impl History {
         }
     }
 
-    pub fn push(&mut self, mut sample: Sample) {
+    pub fn push(&mut self, sample: Sample) {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        self.push_at(sample, now_ms);
+    }
+
+    /// [`History::push`] against a given local clock reading; a sample
+    /// stamped more than [`MAX_AHEAD_SECONDS`] past it is left out.
+    pub fn push_at(&mut self, mut sample: Sample, now_ms: u64) {
+        if sample.timestamp_ms > now_ms.saturating_add(MAX_AHEAD_SECONDS * 1000) {
+            return;
+        }
         sample.processes.clear();
         let at = sample.timestamp_ms;
         match self.samples.back() {
@@ -315,6 +332,24 @@ mod tests {
         );
         assert_eq!(history.cpu()[0], (WINDOW_SECONDS as f64, 3.0));
         assert!(history.latest().unwrap().processes.is_empty());
+    }
+
+    /// Regression (audit F-30): one sample stamped far in the future
+    /// pushed every real sample out of the window.
+    #[test]
+    fn a_far_future_sample_is_left_out() {
+        let mut history = History::default();
+        let now = 1_700_000_000_000 + 20_000;
+        history.push_at(at(10, 1.0), now);
+        history.push_at(at(12, 2.0), now);
+        let mut future = at(0, 9.0);
+        future.timestamp_ms = 32_503_680_000_000; // the year 3000
+        history.push_at(future, now);
+        assert_eq!(history.len(), 2);
+        assert_eq!(history.cpu(), vec![(2.0, 1.0), (0.0, 2.0)]);
+        // A little ahead of this clock is a skew, not an outlier.
+        history.push_at(at(20 + 60, 3.0), now);
+        assert_eq!(history.len(), 3);
     }
 
     #[test]

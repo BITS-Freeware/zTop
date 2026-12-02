@@ -3,13 +3,15 @@
 Updated after every working session.
 
 - **Current milestone:** zTop for Linux, L5 (packaging), after the 0.1.2 release.
-- **Last done:** zTop for Linux L2 (host detail, decision 0077), L3 (processes and control, decision 0067) and L4 (hub, Bonjour, alerts, decision 0075).
-- **Next step:** the outside security review; L5; a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it; then the audit's low findings.
+- **Last done:** the third review's fixes (decision 0079), including `ztop pair`; before that, zTop for Linux L2 to L4 (decisions 0077, 0067, 0075).
+- **Next step:** the next release, with the Homebrew formula moved to it and its `--pair` dropped; the publisher passing `--valid-days` to `build-apt-repo.sh`; the outside security review; L5; a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it; then the audit's low findings.
 - **Blocked on:** nothing.
 
 ## Log
 
 Newest first. One or two lines per session: what changed, what is next.
+
+- 2026-11-29 (third review): Fixed every finding of the third review, regression test first where CI can run one (decision 0079): write-progress deadlines and a per-peer connection cap; thread rows only on `?threads=1`, and remote control refuses thread ids; lossy `/proc` reads and the other Linux collector fixes; hub history bounds; `ztop pair` and a pairing socket, so services print no codes; codes off the command line; pin-matched token reuse; private token writes; per-peer guess spacing; TUI fixes (remote views, tags, pacing, tree, counts); desktop keyring migration and release-only hooks; upgrade restarts; CI pins and a weekly advisory run. macOS code was type-checked and linted from Linux only. Next: the Homebrew formula moves to the next release and drops `--pair`; the publisher passes `--valid-days`; the outside security review.
 
 - 2026-11-29 (advisory): `url` 2.5.8 to 2.5.9 (`form_urlencoded` 1.2.3) clears RUSTSEC-2026-0592, which failed `cargo deny check advisories`; `url` arrives only through `sqlx-core` in the hub. Next: the outside security review.
 

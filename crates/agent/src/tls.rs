@@ -63,6 +63,22 @@ pub fn load_or_create(dir: &Path) -> io::Result<TlsMaterial> {
     })
 }
 
+/// The fingerprint of the certificate already in `dir`, without
+/// creating one: what `ztop fingerprint` prints, so an app that runs
+/// the server as a login item, and never sees its output, can still
+/// pin it.
+pub fn fingerprint_in(dir: &Path) -> io::Result<String> {
+    let cert_pem = fs::read(dir.join("agent-cert.pem"))?;
+    let leaf = CertificateDer::pem_slice_iter(&cert_pem)
+        .next()
+        .ok_or_else(|| io::Error::other("the certificate file is empty"))?
+        .map_err(|error| io::Error::other(format!("bad certificate file: {error}")))?;
+    Ok(format!(
+        "SHA256:{}",
+        hex(&sha2::Sha256::digest(leaf.as_ref()))
+    ))
+}
+
 /// Generate a self-signed certificate for loopback names and write it
 /// with its key. The key file is 0600 on unix.
 fn generate(cert_path: &Path, key_path: &Path) -> io::Result<()> {
@@ -110,6 +126,20 @@ pub async fn serve_on_tls(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_fingerprint_is_read_back_without_making_a_certificate() {
+        let dir = std::env::temp_dir().join(format!("ztop-tls-fp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(
+            fingerprint_in(&dir).is_err(),
+            "no certificate, no fingerprint"
+        );
+        assert!(!dir.exists(), "reading creates nothing");
+        let material = load_or_create(&dir).expect("material");
+        assert_eq!(fingerprint_in(&dir).expect("read"), material.fingerprint);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     /// Regression (audit M6): the key was written with the default
     /// umask, then changed to 0600, and the directory was 0755.

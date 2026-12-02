@@ -13,6 +13,17 @@ if [ "$1" = "configure" ]; then
   if [ -d /run/systemd/system ]; then
     systemctl daemon-reload >/dev/null 2>&1 || true
   fi
+  if [ -n "$2" ] && [ -d /run/systemd/system ]; then
+    # An upgrade. A running system agent restarts onto the new binary, so a fix delivered by
+    # apt upgrade reaches the network-facing agent; one that isn't running stays off.
+    if command -v deb-systemd-invoke >/dev/null 2>&1; then
+      deb-systemd-invoke try-restart ztop-agent.service >/dev/null 2>&1 || true
+    else
+      systemctl try-restart ztop-agent.service >/dev/null 2>&1 || true
+    fi
+    # A package can't restart a person's user service; say so once.
+    echo "ztop is upgraded. If you run the user agent, restart it: systemctl --user restart ztop-agent"
+  fi
   if [ -z "$2" ]; then
     # A first install. Both agents stay off until someone turns one on: the user service serves
     # that person's view of this machine, the system service serves it to a network.

@@ -20,7 +20,7 @@ pub use freshness::{HostLive, HostState};
 pub use history::History;
 pub use hosts::{HostRecord, HostRegistry};
 pub use summary::CardSummary;
-pub use tokens::{FileTokenStore, TokenStore};
+pub use tokens::{FileTokenStore, KeyringFirst, TokenStore};
 
 use std::path::PathBuf;
 

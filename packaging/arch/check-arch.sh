@@ -51,10 +51,10 @@ ztop-monitor)
            /usr/share/doc/ztop/arch.md; do
     grep -qx "$f" <<<"$FILES" || fail "$PKG has no $f"
   done
-  grep -q '^ExecStart=/usr/bin/ztop agent --tls --pair$' /usr/lib/systemd/user/ztop-agent.service \
-    || fail "the packaged unit doesn't start /usr/bin/ztop"
-  grep -q '^ExecStart=/usr/bin/ztop agent --tls --no-advertise ' /usr/lib/systemd/system/ztop-agent.service \
-    || fail "the system unit doesn't start /usr/bin/ztop"
+  grep -q '^ExecStart=/usr/bin/ztop agent --tls$' /usr/lib/systemd/user/ztop-agent.service \
+    || fail "the packaged unit doesn't start /usr/bin/ztop, or prints a pairing code"
+  grep -q '^ExecStart=/usr/bin/ztop agent --tls --no-advertise --no-pair-socket ' /usr/lib/systemd/system/ztop-agent.service \
+    || fail "the system unit doesn't start /usr/bin/ztop, or listens for pairing"
   # systemd treats lines starting with # or ; as comments.
   ! grep -hv '^[[:space:]]*[#;]' /usr/lib/systemd/system/ztop-agent.service /etc/default/ztop-agent \
       | grep -Eq -- '--pair|--allow-control|--allow-manage' \
@@ -67,17 +67,20 @@ ztop-monitor)
   grep -Eq '^\{"pin":"SHA256:[0-9a-f]+","token":"[0-9a-f]+"\}$' <<<"$PAIRED" || fail "pair-system-agent printed $PAIRED"
   [ "$(stat -c %U:%a /var/lib/ztop)" = "ztop:700" ] || fail "/var/lib/ztop is not ztop's alone"
 
-  step "A client pairs with the installed agent"
+  step "A client pairs with the installed agent through ztop pair"
   HOME_DIR="$SRC/agent-home"; mkdir -p "$HOME_DIR"
   PORT=$((20000 + $$ % 20000))
   ! (exec 3<>"/dev/tcp/127.0.0.1/$PORT") 2>/dev/null || fail "port $PORT is already taken"
-  HOME="$HOME_DIR" ztop agent --tls --pair --no-advertise --port "$PORT" >"$HOME_DIR/agent.log" 2>&1 &
+  HOME="$HOME_DIR" ztop agent --tls --no-advertise --port "$PORT" >"$HOME_DIR/agent.log" 2>&1 &
   AGENT=$!
   for _ in $(seq 50); do grep -q '^TLS fingerprint:' "$HOME_DIR/agent.log" && break; sleep 0.2; done
-  code="$(sed -n 's/^Pairing code: \([A-Za-z0-9]*\).*/\1/p' "$HOME_DIR/agent.log" | head -1)"
-  pin="$(sed -n 's/^TLS fingerprint: \(SHA256:[0-9a-f]*\)$/\1/p' "$HOME_DIR/agent.log" | head -1)"
-  [ -n "$code" ] && [ -n "$pin" ] || { cat "$HOME_DIR/agent.log" >&2; fail "the agent printed no pairing code and fingerprint"; }
-  HOME="$HOME_DIR" ztop connect --tls --pin "$pin" --code "$code" --once "127.0.0.1:$PORT"
+  grep -q 'Pairing code' "$HOME_DIR/agent.log" && fail "the agent printed a pairing code into its log"
+  offer="$(HOME="$HOME_DIR" ztop pair --json)" || { cat "$HOME_DIR/agent.log" >&2; fail "ztop pair got no code"; }
+  code="$(sed -n 's/.*"code":"\([A-Za-z0-9]*\)".*/\1/p' <<<"$offer")"
+  pin="$(sed -n 's/.*"fingerprint":"\(SHA256:[0-9a-f]*\)".*/\1/p' <<<"$offer")"
+  [ -n "$code" ] && [ -n "$pin" ] || fail "ztop pair printed $offer"
+  [ "$pin" = "$(HOME="$HOME_DIR" ztop fingerprint)" ] || fail "ztop fingerprint disagrees with ztop pair"
+  printf '%s\n' "$code" | HOME="$HOME_DIR" ztop connect --tls --pin "$pin" --code - --once "127.0.0.1:$PORT"
   kill "$AGENT"; wait "$AGENT" 2>/dev/null || true; AGENT=""
   ;;
 ztop-desktop)

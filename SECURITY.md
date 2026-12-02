@@ -17,15 +17,19 @@ will be credited in the changelog if you want to be.
 
 - There is no remote command execution and no shell, by design — not a
   disabled feature, an absent one. The agent and the hub are read-only by
-  default; the one way to act on a machine is sending a signal from a fixed
-  catalog to, or renicing, one named process, and only when the agent runs
-  with `--allow-control` and the token holds the `control` right.
+  default; the one way to act on a machine is one of four actions on one
+  named process: sending a signal from a fixed catalog, renicing it,
+  setting its I/O priority, or setting its CPU affinity. Each needs an agent
+  run with `--allow-control` and a token that holds the `control` right,
+  and a remote request names whole processes: a thread id is refused.
 - The agent and hub bind to the loopback interface until explicitly
   configured otherwise. Serving beyond loopback requires TLS and pairing;
   without TLS, other addresses are refused.
 - Remote clients need a token derived from pairing. Tokens are revocable and
-  carry only the rights they were granted; signals and renice are refused
+  carry only the rights they were granted; the control actions are refused
   unless the agent config enables them and the token has that right.
+- Pairing codes are handed out on request (`ztop pair`) to the user the
+  agent runs as, so services never print one into a log.
 - The agent runs unprivileged and never asks for root. Data it may not read
   is shown as unavailable, never faked.
 

@@ -3386,6 +3386,7 @@ name = "ztop"
 version = "0.1.2"
 dependencies = [
  "clap",
+ "serde_json",
  "tokio",
  "ztop-agent",
  "ztop-core",

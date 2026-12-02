@@ -210,6 +210,51 @@ pub fn execute(plan: &Plan) -> Vec<(u32, Result<(), String>)> {
         .collect()
 }
 
+/// Apply a plan that arrived from another machine: as [`execute`], but
+/// a pid that names a thread rather than a process is refused. On
+/// Linux a signal sent to a thread id goes to its whole process, so a
+/// client that showed a thread as a process of its own would end the
+/// program it belongs to (audit F-03).
+pub fn execute_remote(plan: &Plan) -> Vec<(u32, Result<(), String>)> {
+    plan.pids
+        .iter()
+        .map(|pid| {
+            let result = match thread_group_of(*pid) {
+                Some(group) => Err(format!(
+                    "{pid} is a thread of process {group}: act on the process"
+                )),
+                None => apply_one(*pid, plan.action),
+            };
+            (*pid, result)
+        })
+        .collect()
+}
+
+/// The process a thread id belongs to, when `pid` names a thread other
+/// than its group's leader; `None` for a process (or a pid that does
+/// not exist). Linux only: elsewhere a pid is always a process.
+pub fn thread_group_of(pid: u32) -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read(format!("/proc/{pid}/status")).ok()?;
+        let group = parse_tgid(&String::from_utf8_lossy(&status))?;
+        (group != pid).then_some(group)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// The `Tgid:` line of a Linux `/proc/<pid>/status`.
+pub fn parse_tgid(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Tgid:"))
+        .and_then(|value| value.trim().parse().ok())
+}
+
 fn send_signal(pid: u32, sig: i32) -> Result<(), String> {
     let rc = unsafe { libc::kill(pid as libc::c_int, sig) };
     if rc == 0 {
@@ -343,6 +388,48 @@ unsafe fn setpriority_sys(pid: u32, nice: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_thread_group_reads_from_the_status_tgid_line() {
+        let status = "Name:\tworker\nUmask:\t0022\nState:\tS (sleeping)\nTgid:\t4120\nPid:\t4133\n";
+        assert_eq!(parse_tgid(status), Some(4120));
+        assert_eq!(parse_tgid("Name:\tx\n"), None);
+        assert_eq!(parse_tgid("Tgid:\tnope\n"), None);
+    }
+
+    /// Regression (audit F-03): a thread id sent over the network was
+    /// signalled like a process, and on Linux that ends the whole
+    /// process. A remote plan now refuses it, and still runs on the
+    /// process itself.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_remote_plan_refuses_a_thread_id_and_accepts_its_process() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as u32;
+            sender.send(tid).expect("send tid");
+            let _ = wait.recv();
+        });
+        let tid = receiver.recv().expect("tid");
+        let me = std::process::id();
+        assert_eq!(thread_group_of(tid), Some(me));
+        assert_eq!(thread_group_of(me), None);
+        let results = execute_remote(&Plan {
+            pids: vec![tid, me],
+            action: Control::Signal(0),
+        });
+        assert!(
+            results[0]
+                .1
+                .as_ref()
+                .is_err_and(|error| error.contains("is a thread of process")),
+            "{results:?}"
+        );
+        assert_eq!(results[1], (me, Ok(())));
+        release.send(()).expect("release");
+        worker.join().expect("join");
+    }
 
     #[test]
     fn signal_zero_reports_liveness_without_side_effects() {

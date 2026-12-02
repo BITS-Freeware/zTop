@@ -12,7 +12,9 @@ use std::time::Instant;
 use adw::prelude::*;
 use gtk::{gio, glib};
 use ztop_desktop_core::freshness::POLL_INTERVAL;
-use ztop_desktop_core::{FileTokenStore, HostLive, HostRecord, HostRegistry, TokenStore, agent};
+use ztop_desktop_core::{
+    FileTokenStore, HostLive, HostRecord, HostRegistry, KeyringFirst, TokenStore, agent,
+};
 
 use crate::alerts::AlertsPage;
 use crate::card::Card;
@@ -122,7 +124,7 @@ impl Fleet {
         let empty = adw::StatusPage::builder()
             .icon_name("network-server-symbolic")
             .title("No Hosts Yet")
-            .description("Add a machine running ztop agent. A remote agent needs its TLS fingerprint and a pairing code, both printed when it starts with --tls --pair.")
+            .description("Add a machine running ztop agent. A remote agent needs its TLS fingerprint and a pairing code: run ztop pair on that machine to get both.")
             .child(&add_first)
             .build();
         let loading = adw::StatusPage::builder().title("Loading…").build();
@@ -205,8 +207,13 @@ impl Fleet {
             return;
         };
         let loaded = gio::spawn_blocking(move || {
+            // With a keyring, tokens a keyring-less launch left in files
+            // move into it as they are read, and removals clear both.
             let store: Arc<dyn TokenStore> = match SecretServiceStore::probe() {
-                Some(store) => Arc::new(store),
+                Some(store) => Arc::new(KeyringFirst::new(
+                    Arc::new(store),
+                    FileTokenStore::new(&dir),
+                )),
                 None => Arc::new(FileTokenStore::new(&dir)),
             };
             let registry = HostRegistry::load(&dir).map_err(|e| e.to_string())?;
@@ -249,6 +256,10 @@ impl Fleet {
             }
             None => glib::ControlFlow::Break,
         });
+        // The recorded-run hooks exist only in debug builds: a release
+        // build ignores the environment that seeds hosts, pairs and
+        // writes snapshots (audit F-36).
+        #[cfg(debug_assertions)]
         crate::hooks::run(&self);
     }
 
@@ -263,6 +274,7 @@ impl Fleet {
     }
 
     /// Each saved host's name and the word its card shows now.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // used by the debug-only hooks
     pub fn states(&self) -> Vec<(String, &'static str)> {
         let live = self.live.borrow();
         let hub_states = self.hub_states.borrow();
@@ -278,6 +290,7 @@ impl Fleet {
             .collect()
     }
 
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // used by the debug-only hooks
     pub fn token_store_kind(&self) -> &'static str {
         self.store.borrow().as_ref().map_or("none", |s| s.kind())
     }
@@ -672,6 +685,7 @@ impl Fleet {
     }
 
     /// Adds a rule for every host (recorded runs), unless rules exist.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))] // used by the debug-only hooks
     pub fn seed_alert(&self, rule: AlertRule) {
         if self.alert_rules().is_empty() {
             self.add_alert_rule(rule);

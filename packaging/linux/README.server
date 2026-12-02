@@ -29,17 +29,19 @@ signals, renice or token management, and it never advertises itself.
        {"name": "web-1", "target": "100.64.0.10:7100",
         "pin": "SHA256:...", "token": "..."}
 
-   The pairing code never reaches the journal or the network: the helper pairs
-   over loopback and prints only the result.
+   The pairing code never reaches the journal, the network or a command line:
+   the helper pairs over loopback, hands the code over on standard input, and
+   prints only the result. If it says pairing failed, check the tokens file for
+   a token you don't know.
 
 3. Turn the agent on:
 
        sudo systemctl enable --now ztop-agent
        journalctl -u ztop-agent
 
-Upgrades leave a running agent on the old binary until it restarts
-(sudo systemctl restart ztop-agent). Removing the package stops and disables
-it; purging also deletes /var/lib/ztop, so every client has to pair again.
+An upgrade restarts a running system agent, so it runs the new binary.
+Removing the package stops and disables it; purging also deletes
+/var/lib/ztop, so every client has to pair again.
 
 To revoke every client, stop the agent, delete /var/lib/ztop/ztop/tokens.json
 and start it again.

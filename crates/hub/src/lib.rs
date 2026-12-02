@@ -49,6 +49,15 @@ pub const MAX_HISTORY_SECONDS: u64 = 3600;
 /// How often the retention prune runs.
 const PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
+/// How many history answers may be built or sent at once, the agent's
+/// own bound (decision 0069); the rest are told to retry.
+const HISTORY_READERS: usize = 2;
+
+/// The largest sample the hub stores. A sample without its process
+/// list is a few kilobytes even on a large machine; an agent that sends
+/// far more is not stored, so one agent cannot fill the hub's disk.
+pub const MAX_STORED_SAMPLE: usize = 1024 * 1024;
+
 /// One watched agent, as the hub's config file names it:
 /// `"target"` is `host:port`; `"pin"` (present = TLS, matching what
 /// the agent printed) and `"token"` are optional for loopback agents
@@ -74,12 +83,19 @@ impl HubConfig {
     /// Load and validate the config: names must be unique, every
     /// agent needs a target, and a pin must look like the agent's
     /// fingerprint (`SHA256:<64 hex>`).
+    ///
+    /// A config that holds agent tokens must be readable by its owner
+    /// only: anyone who can read a token can read that agent (audit
+    /// F-18).
     pub fn load(path: &Path) -> std::io::Result<HubConfig> {
         let text = std::fs::read_to_string(path)?;
         let config: HubConfig = serde_json::from_str(&text).map_err(|error| {
             std::io::Error::other(format!("{} is not a hub config: {error}", path.display()))
         })?;
         config.validate().map_err(std::io::Error::other)?;
+        if config.agents.iter().any(|agent| agent.token.is_some()) {
+            refuse_shared_secret_file(path)?;
+        }
         Ok(config)
     }
 
@@ -206,6 +222,22 @@ impl Store {
             .collect())
     }
 
+    /// The stored payloads for `host` from the last `seconds` seconds,
+    /// oldest first, as the JSON text the hub wrote: a history answer
+    /// splices them in without parsing every sample (audit F-17).
+    pub async fn since_raw(&self, host: &str, seconds: u64) -> Result<Vec<String>, sqlx::Error> {
+        let from = now_ms().saturating_sub(seconds.saturating_mul(1000)) as i64;
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT payload FROM samples WHERE host = ? AND received_ms >= ? \
+             ORDER BY received_ms ASC, id ASC",
+        )
+        .bind(host)
+        .bind(from)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows.into_iter().map(|row| row.0).collect())
+    }
+
     /// Delete rows older than `older_than_ms` milliseconds; the
     /// retention task's worker. The argument is an age relative to
     /// now, not a timestamp ([`HubState::prune_expired`] passes the
@@ -218,6 +250,25 @@ impl Store {
             .await?;
         Ok(())
     }
+}
+
+/// Refuse a file other users may read: it holds tokens.
+fn refuse_shared_secret_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(std::io::Error::other(format!(
+                "{} holds agent tokens but other users can read it (mode {mode:03o}): \
+                 run chmod 600 on it, then revoke and re-pair any token that may have been read",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 /// Create `path` empty with mode 0600 if it is missing, and take group
@@ -272,6 +323,12 @@ pub struct HubState {
     /// size); a snapshot is served from here, and from the store only
     /// before the first poll since start.
     pub latest: Mutex<HashMap<String, Sample>>,
+    /// History answers being built or sent; see [`HISTORY_READERS`].
+    history_readers: Arc<tokio::sync::Semaphore>,
+    /// Inserts that failed in a row, so a full disk or a locked
+    /// database is logged once when it starts and once when it clears,
+    /// not on every poll or never.
+    insert_failures: Mutex<u64>,
 }
 
 impl HubState {
@@ -295,6 +352,8 @@ impl HubState {
             enforce_auth,
             statuses: Mutex::new(statuses),
             latest: Mutex::new(HashMap::new()),
+            history_readers: Arc::new(tokio::sync::Semaphore::new(HISTORY_READERS)),
+            insert_failures: Mutex::new(0),
         })
     }
 
@@ -322,11 +381,23 @@ impl HubState {
                     processes: Vec::new(),
                     ..sample.clone()
                 };
-                if let Ok(payload) = serde_json::to_string(&stored) {
-                    let _ = self
-                        .store
-                        .insert(&agent.name, stored.timestamp_ms, now_ms(), &payload)
-                        .await;
+                match serde_json::to_string(&stored) {
+                    Ok(payload) if payload.len() > MAX_STORED_SAMPLE => self.note_insert(
+                        &agent.name,
+                        Err(format!(
+                            "the sample is {} bytes, past the {MAX_STORED_SAMPLE}-byte limit",
+                            payload.len()
+                        )),
+                    ),
+                    Ok(payload) => {
+                        let inserted = self
+                            .store
+                            .insert(&agent.name, stored.timestamp_ms, now_ms(), &payload)
+                            .await
+                            .map_err(|error| error.to_string());
+                        self.note_insert(&agent.name, inserted);
+                    }
+                    Err(error) => self.note_insert(&agent.name, Err(error.to_string())),
                 }
                 self.latest
                     .lock()
@@ -343,6 +414,34 @@ impl HubState {
                 status.last_error = Some(error);
             }
         }
+    }
+
+    /// Log a failed insert when failures start, and the count when they
+    /// clear (audit F-18: they were discarded).
+    fn note_insert(&self, agent: &str, outcome: Result<(), String>) {
+        let mut failures = self.insert_failures.lock().expect("insert failures");
+        match outcome {
+            Ok(()) => {
+                if *failures > 0 {
+                    eprintln!(
+                        "ztop-hub: storing history works again after {} failed insert(s)",
+                        *failures
+                    );
+                    *failures = 0;
+                }
+            }
+            Err(error) => {
+                if *failures == 0 {
+                    eprintln!("ztop-hub: storing a sample from {agent} failed: {error}");
+                }
+                *failures += 1;
+            }
+        }
+    }
+
+    /// Inserts that have failed since the last one that worked.
+    pub fn failed_inserts(&self) -> u64 {
+        *self.insert_failures.lock().expect("insert failures")
     }
 
     /// Delete history past the retention window: the retention task's
@@ -395,10 +494,13 @@ struct Envelope<T> {
 /// The `host` and `seconds` query parameters the hub's read routes
 /// take. `host` is the config's name for the agent, not necessarily
 /// the sample's hostname.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct HostQuery {
     host: Option<String>,
     seconds: Option<u64>,
+    /// `1` asks for thread rows, which are left out otherwise, as the
+    /// agent does (decision 0079).
+    threads: Option<String>,
 }
 
 /// Build the hub's HTTP router over `state`.
@@ -461,17 +563,30 @@ async fn health() -> Json<serde_json::Value> {
     }))
 }
 
-/// The body of `POST /v1/pair`: the hub's shown code.
+/// The body of `POST /v1/pair`: the hub's shown code, and whether the
+/// client wants a token that may only read.
 #[derive(Debug, Deserialize)]
 struct PairBody {
     code: String,
+    #[serde(default)]
+    read_only: bool,
 }
 
 /// `POST /v1/pair`: trade the hub's pairing code for a hub token.
 /// The response is the agent's shape; the token only opens the hub.
-async fn pair(State(state): State<Arc<HubState>>, Json(body): Json<PairBody>) -> Response {
+async fn pair(
+    State(state): State<Arc<HubState>>,
+    peer: Option<axum::Extension<ztop_agent::serving::Peer>>,
+    Json(body): Json<PairBody>,
+) -> Response {
     let mut auth = state.auth.lock().expect("auth");
-    ztop_agent::pair_response(&mut auth, &body.code, "ztop-hub")
+    ztop_agent::pair_response_from(
+        &mut auth,
+        &body.code,
+        "ztop-hub",
+        peer.and_then(|peer| peer.0.0),
+        body.read_only,
+    )
 }
 
 /// `GET /v1/hosts`: what the hub watches, unreachable hosts last.
@@ -543,10 +658,11 @@ async fn snapshot(State(state): State<Arc<HubState>>, query: Query<HostQuery>) -
         Some(sample) => Ok(Some(sample)),
         None => state.store.latest(&host).await,
     };
+    let threads = matches!(query.threads.as_deref(), Some("1" | "true"));
     match latest {
         Ok(Some(sample)) => Json(Envelope {
             protocol: ztop_core::client::PROTOCOL_VERSION,
-            body: json!({ "sample": sample }),
+            body: json!({ "sample": ztop_agent::for_client(sample, threads) }),
         })
         .into_response(),
         Ok(None) => (
@@ -583,18 +699,61 @@ async fn history(State(state): State<Arc<HubState>>, query: Query<HostQuery>) ->
         .seconds
         .unwrap_or(MAX_HISTORY_SECONDS)
         .min(MAX_HISTORY_SECONDS);
-    match state.store.since(host, seconds).await {
-        Ok(samples) => Json(Envelope {
-            protocol: ztop_core::client::PROTOCOL_VERSION,
-            body: json!({ "seconds": seconds, "samples": samples }),
-        })
-        .into_response(),
-        Err(error) => (
+    let Ok(slot) = state.history_readers.clone().try_acquire_owned() else {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            [(axum::http::header::RETRY_AFTER, "1")],
+            "busy: other history answers are being built, retry in a second",
+        )
+            .into_response();
+    };
+    let payloads = match state.store.since_raw(host, seconds).await {
+        Ok(payloads) => payloads,
+        Err(error) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                format!("history read failed: {error}"),
+            )
+                .into_response();
+        }
+    };
+    match tokio::task::spawn_blocking(move || splice_history(seconds, &payloads)).await {
+        Ok(bytes) => (
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            ztop_agent::serving::held_body(bytes, slot),
+        )
+            .into_response(),
+        Err(_) => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("history read failed: {error}"),
+            "history answer failed to build",
         )
             .into_response(),
     }
+}
+
+/// The history envelope with the stored payloads spliced in as they
+/// are. Each is checked to be one JSON value (without building it), so
+/// a damaged row is skipped, as before, rather than breaking the
+/// answer.
+fn splice_history(seconds: u64, payloads: &[String]) -> Vec<u8> {
+    let mut out = format!(
+        "{{\"protocol\":{},\"seconds\":{seconds},\"samples\":[",
+        ztop_core::client::PROTOCOL_VERSION
+    )
+    .into_bytes();
+    let mut first = true;
+    for payload in payloads {
+        if serde_json::from_str::<serde::de::IgnoredAny>(payload).is_err() {
+            continue;
+        }
+        if !first {
+            out.push(b',');
+        }
+        first = false;
+        out.extend_from_slice(payload.as_bytes());
+    }
+    out.extend_from_slice(b"]}");
+    out
 }
 
 /// `GET /v1/tokens`: the hub's accepted clients, oldest first.
@@ -656,6 +815,9 @@ fn bind_rules(bind: std::net::IpAddr, tls: bool) -> Result<(), String> {
 /// answer clients until the process is stopped. With `pair`, print a
 /// pairing code for clients. With `tls`, serve HTTPS with the same
 /// self-signed certificate scheme as the agent and enforce tokens.
+/// With `pair_on_request`, `ztop pair --hub` run as this user asks the
+/// running hub for a code (decision 0079).
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     bind: std::net::IpAddr,
     port: u16,
@@ -664,6 +826,7 @@ pub async fn serve(
     pair: bool,
     allow_manage: bool,
     tls: bool,
+    pair_on_request: bool,
 ) -> std::io::Result<()> {
     bind_rules(bind, tls).map_err(std::io::Error::other)?;
     let config = HubConfig::load(agents_path)?;
@@ -707,9 +870,36 @@ pub async fn serve(
         })?;
         let material = ztop_agent::tls::load_or_create(&dir.join("hub"))?;
         println!("TLS fingerprint: {}", material.fingerprint);
+        if pair_on_request {
+            open_pair_socket(&state, Some(material.fingerprint.clone()), allow_manage);
+        }
         return ztop_agent::serving::serve(listener, Some(material.config), router(state)).await;
     }
+    if pair_on_request {
+        open_pair_socket(&state, None, allow_manage);
+    }
     ztop_agent::serving::serve(listener, None, router(state)).await
+}
+
+/// Answer `ztop pair --hub` on the hub's state directory socket. Hub
+/// tokens only read: the hub has no control to grant.
+fn open_pair_socket(state: &Arc<HubState>, fingerprint: Option<String>, allow_manage: bool) {
+    let Some(dir) = ztop_core::paths::state_dir().map(|dir| dir.join("hub")) else {
+        return;
+    };
+    let held = state.clone();
+    let issue = ztop_agent::pair_socket::issuer(
+        move |rights| ztop_agent::pair_socket::start_on(&held.auth, rights),
+        false,
+        allow_manage,
+    );
+    match ztop_agent::pair_socket::listen(&dir, issue, fingerprint) {
+        Ok(true) => {}
+        Ok(false) => eprintln!(
+            "ztop-hub: another hub answers `ztop pair --hub` for this user; this one does not"
+        ),
+        Err(error) => eprintln!("ztop-hub: `ztop pair --hub` is unavailable: {error}"),
+    }
 }
 
 /// Start one poller per agent plus the retention prune. Each poller
@@ -810,6 +1000,8 @@ mod tests {
             enforce_auth: false,
             statuses: Mutex::new(HashMap::new()),
             latest: Mutex::new(HashMap::new()),
+            history_readers: Arc::new(tokio::sync::Semaphore::new(HISTORY_READERS)),
+            insert_failures: Mutex::new(0),
         })
     }
 
@@ -1104,6 +1296,144 @@ mod tests {
         let state = hub_with(two_agents(), false).await;
         let response = get(router(state), "/v1/snapshot?host=host-b").await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Regression (audit F-17): hub history had no bound on answers in
+    /// flight. Two may be built or sent at once; a third is told to
+    /// retry until one has been read.
+    #[tokio::test]
+    async fn history_answers_in_flight_are_bounded() {
+        let state = hub_with(two_agents(), false).await;
+        let sample = a_sample("host-a", now_ms(), 1.0);
+        state
+            .store
+            .insert(
+                "host-a",
+                sample.timestamp_ms,
+                now_ms(),
+                &serde_json::to_string(&sample).unwrap(),
+            )
+            .await
+            .expect("insert");
+        let mut unread = Vec::new();
+        for _ in 0..HISTORY_READERS {
+            let response = get(router(state.clone()), "/v1/history?host=host-a").await;
+            assert_eq!(response.status(), StatusCode::OK);
+            unread.push(response);
+        }
+        let busy = get(router(state.clone()), "/v1/history?host=host-a").await;
+        assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
+        let body = text(unread.remove(0)).await;
+        let value: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(value["samples"][0]["hostname"], "host-a");
+        let after = get(router(state), "/v1/history?host=host-a").await;
+        assert_eq!(after.status(), StatusCode::OK);
+    }
+
+    /// Stored payloads are spliced into the answer as they are; a row
+    /// that is not one JSON value is skipped, as parsing skipped it.
+    #[test]
+    fn history_splices_stored_payloads_and_skips_damaged_ones() {
+        let payloads = vec![
+            r#"{"a":1}"#.to_string(),
+            "{broken".to_string(),
+            r#"{"b":[2,3]}"#.to_string(),
+        ];
+        let bytes = splice_history(60, &payloads);
+        let value: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert_eq!(
+            value,
+            serde_json::json!({"protocol": 1, "seconds": 60, "samples": [{"a": 1}, {"b": [2, 3]}]})
+        );
+        let empty: serde_json::Value =
+            serde_json::from_slice(&splice_history(5, &[])).expect("json");
+        assert_eq!(empty["samples"], serde_json::json!([]));
+    }
+
+    /// Regression (audit F-18): insert errors were discarded, so a full
+    /// disk lost history silently. They are counted (and logged when
+    /// they start), and an oversized sample is not stored.
+    #[tokio::test]
+    async fn failed_and_oversized_inserts_are_counted_not_dropped_silently() {
+        let state = hub_with(two_agents(), false).await;
+        let agent = state.config.agents[0].clone();
+        let mut huge = a_sample("host-a", now_ms(), 1.0);
+        huge.system = "x".repeat(MAX_STORED_SAMPLE + 1);
+        state.record(&agent, Ok(huge)).await;
+        assert_eq!(state.failed_inserts(), 1);
+        assert!(
+            state
+                .store
+                .since("host-a", 60)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        sqlx::query("DROP TABLE samples")
+            .execute(&state.store.pool)
+            .await
+            .expect("drop");
+        state
+            .record(&agent, Ok(a_sample("host-a", now_ms(), 1.0)))
+            .await;
+        assert_eq!(state.failed_inserts(), 2);
+    }
+
+    /// Regression (audit F-18): an agents file with tokens was loaded
+    /// whatever its mode. One other users can read is refused.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_config_with_tokens_must_be_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ztop-hub-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let with_token = dir.join("with-token.json");
+        std::fs::write(
+            &with_token,
+            r#"{"agents":[{"name":"a","target":"host-a:7100","token":"t"}]}"#,
+        )
+        .expect("write");
+        let without = dir.join("without.json");
+        std::fs::write(
+            &without,
+            r#"{"agents":[{"name":"a","target":"127.0.0.1:7100"}]}"#,
+        )
+        .expect("write");
+        for path in [&with_token, &without] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        }
+        let refused = HubConfig::load(&with_token).expect_err("a shared file with tokens");
+        assert!(refused.to_string().contains("chmod 600"), "{refused}");
+        assert!(
+            HubConfig::load(&without).is_ok(),
+            "no tokens, nothing to hide"
+        );
+        std::fs::set_permissions(&with_token, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod");
+        assert!(HubConfig::load(&with_token).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Thread rows from an agent that still sends them are left out of
+    /// the hub's snapshot unless asked for (audit F-03).
+    #[tokio::test]
+    async fn the_snapshot_leaves_out_thread_rows_unless_asked() {
+        let state = hub_with(two_agents(), false).await;
+        let agent = state.config.agents[0].clone();
+        let mut sample = a_sample("host-a", now_ms(), 1.0);
+        let mut thread = a_process(11);
+        thread.is_thread = true;
+        sample.processes = vec![a_process(10), thread];
+        state.record(&agent, Ok(sample)).await;
+        let count = |body: String| -> usize {
+            let value: serde_json::Value = serde_json::from_str(&body).expect("json");
+            value["sample"]["processes"].as_array().expect("rows").len()
+        };
+        let plain = text(get(router(state.clone()), "/v1/snapshot?host=host-a").await).await;
+        assert_eq!(count(plain), 1);
+        let asked = text(get(router(state), "/v1/snapshot?host=host-a&threads=1").await).await;
+        assert_eq!(count(asked), 2);
     }
 
     #[tokio::test]

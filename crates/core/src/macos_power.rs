@@ -63,6 +63,7 @@ unsafe extern "C" {
         type_: u32,
         conn: *mut io_connect_t,
     ) -> kern_return_t;
+    fn IOServiceClose(conn: io_connect_t) -> kern_return_t;
     fn IOConnectCallStructMethod(
         conn: io_connect_t,
         method_index: u32,
@@ -156,10 +157,23 @@ impl SMCKeyData {
     }
 }
 
+/// Whether an SMC key's reported data size fits the answer's 32 bytes.
+fn smc_size_fits(size: u32) -> bool {
+    usize::try_from(size).is_ok_and(|size| size <= std::mem::size_of::<[u8; 32]>())
+}
+
 // ── SMC connection ───────────────────────────────────────────────────
 #[derive(Debug)]
 struct SmcConn {
     conn: io_connect_t,
+}
+
+impl Drop for SmcConn {
+    fn drop(&mut self) {
+        unsafe {
+            IOServiceClose(self.conn);
+        }
+    }
 }
 
 impl SmcConn {
@@ -185,12 +199,13 @@ impl SmcConn {
         }
         let mut conn: io_connect_t = 0;
         let kr = unsafe { IOServiceOpen(svc, mach_task_self_, 0, &mut conn) };
-        if kr != KERN_SUCCESS || conn == 0 {
-            return None;
-        }
-        // The connection is ours now; the service object can go.
+        // The service object goes either way: once open, the connection
+        // is ours; when the open failed, nothing holds it.
         unsafe {
             IOObjectRelease(svc);
+        }
+        if kr != KERN_SUCCESS || conn == 0 {
+            return None;
         }
         Some(SmcConn { conn })
     }
@@ -228,6 +243,11 @@ impl SmcConn {
         // and dataType's big-endian byte expansion spells the type code.
         let size = u32::from_le_bytes(kd.key_info[0..4].try_into().ok()?);
         let dt = u32::from_le_bytes(kd.key_info[4..8].try_into().ok()?);
+        // The answer has room for 32 bytes; a key that claims more would
+        // index past it and panic the sampler (audit F-16).
+        if !smc_size_fits(size) {
+            return None;
+        }
 
         // Now read the actual bytes; the request carries the expected
         // size in keyInfo.dataSize (probe18).
@@ -544,6 +564,14 @@ struct GpuUtil {
     service: io_service_t,
 }
 
+impl Drop for GpuUtil {
+    fn drop(&mut self) {
+        unsafe {
+            IOObjectRelease(self.service);
+        }
+    }
+}
+
 impl GpuUtil {
     /// Find the GPU service. IOGPU is the graphics accelerator's class
     /// on every supported macOS; AGXAccelerator is the older name kept
@@ -796,6 +824,16 @@ impl PowerHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Regression (audit F-16): a key whose reported size passed 32
+    /// bytes was sliced out of the 32-byte answer and panicked.
+    #[test]
+    fn an_smc_key_larger_than_the_answer_is_refused() {
+        assert!(smc_size_fits(0));
+        assert!(smc_size_fits(32));
+        assert!(!smc_size_fits(33));
+        assert!(!smc_size_fits(u32::MAX));
+    }
 
     #[test]
     fn power_history_starts_unavailable() {

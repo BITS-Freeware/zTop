@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: advisories
+# A weekly check of both lockfiles against the RustSec advisory
+# database, so an advisory published against an unchanged dependency
+# shows up within a week instead of on the next push.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  advisories:
+    name: cargo deny advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2
+        with:
+          tool: cargo-deny
+      - name: The engine workspace
+        run: cargo deny check advisories
+      - name: The desktop workspace
+        run: cargo deny --manifest-path desktop/Cargo.toml check advisories

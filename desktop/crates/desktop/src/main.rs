@@ -8,6 +8,7 @@ mod app;
 mod card;
 mod detail;
 mod dialogs;
+#[cfg(debug_assertions)]
 mod hooks;
 mod processes;
 mod secret;

@@ -32,23 +32,28 @@ Stop: `launchctl unload ~/Library/LaunchAgents/com.ztop.agent.plist`.
 Stop: `systemctl --user stop ztop-agent`.
 
 The agent binds 127.0.0.1 only; TLS + pairing is what lets a client on
-another machine talk to it. First start prints the pairing code and the
-TLS fingerprint to the service's log (`~/Library/Logs/ztop-agent.log`
-under launchd, `$(brew --prefix)/var/log/ztop-agent.log` under
-`brew services`, `journalctl --user -u ztop-agent` under systemd).
+another machine talk to it. To pair a client, run `ztop pair` as the
+user the service runs as: it asks the running agent for a pairing code
+over a socket in the agent's private state directory and prints the
+code and the TLS fingerprint (decision 0079). `ztop fingerprint` prints
+the fingerprint alone. The services print no code, so none reaches a
+log. Give the code to the client with `ztop connect --code -`, which
+reads it from standard input (or asks for it on a terminal), so it
+never shows in the process list.
 
-The pairing code is a credential for its five minutes, so the agent
-guards it (decision 0061): before printing it into a log file, the
-agent narrows that file to its owner (mode 0600); if another user owns
-the file, the code goes to `pairing-code` (mode 0600) in the agent's
-state directory instead and the log only says where. Five wrong
-guesses burn a code, and guesses are spaced a second apart.
+The pairing code is a credential for its five minutes. Five wrong
+guesses burn a code, and each client address waits a second between
+guesses. An agent started by hand with `--pair` still prints a code at
+start; before printing it into a log file it narrows that file to its
+owner (mode 0600), and if the file is not private it writes the code
+to `pairing-code` (mode 0600) in the agent's state directory instead
+(decision 0061).
 
 Token management (`GET /v1/tokens`, `DELETE /v1/tokens/{id}`) needs a
 token paired with `--allow-manage`; the shipped services do not pass
 it, so no client paired through them can list or revoke tokens. To
-manage tokens, stop the service and run `ztop agent --tls --pair
---allow-manage` once by hand to pair your own client.
+manage tokens, add `--allow-manage` to the service, restart it, and
+pair your own client with a code from `ztop pair --manage`.
 
 ## Arch Linux and Omarchy
 
