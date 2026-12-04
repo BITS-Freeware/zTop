@@ -11,6 +11,7 @@ Updated after every working session.
 
 Newest first. One or two lines per session: what changed, what is next.
 
+- 2026-12-04: Homebrew moves to v0.2.0: the formula builds the tag, and its service drops `--pair` (pair with `ztop pair`). The Homebrew CI check now really builds the checkout: its URL substitution had stopped matching the three-line url/tag/revision block, so it built the published tag; it now fails when nothing matches, and pairs the service through `ztop pair`. Next: the Arch package moves to the tag; the outside security review.
 - 2026-12-03: Release 0.2.0: the workspace, the desktop app's engine dependency, the Arch packages and both man pages move to 0.2.0, carrying the three reviews' fixes and `ztop pair`. Next: tag `v0.2.0`, publish the packages, then move the Homebrew formula to the tag and drop its `--pair`.
 
 - 2026-12-03: CodeQL for the engine (decision 0082): Rust, Actions, Python and Ruby on every pull request, push to main and weekly. Next: unchanged.

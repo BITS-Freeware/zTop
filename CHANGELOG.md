@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Homebrew formula builds v0.2.0, and its `brew services` agent no longer passes `--pair`: pair a client with `ztop pair` (decision 0079).
+
+### Fixed
+
+- The Homebrew CI check builds the formula from the checkout under test. Its URL substitution had stopped matching the formula, so it built the published tag instead; it now fails if the substitution finds nothing.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
