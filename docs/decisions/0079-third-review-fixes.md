@@ -28,9 +28,9 @@ tokens file can ask. A socket left by a killed server is replaced; one
 a live server answers on is left alone.
 
 - The user services (systemd, launchd) drop `--pair`; a client pairs
-  with a code from `ztop pair`. The Homebrew formula builds v0.1.2,
-  which has no `ztop pair`, and keeps `--pair` until it moves to a
-  release that has it.
+  with a code from `ztop pair`. The Homebrew formula built v0.1.2,
+  which has no `ztop pair`, and kept `--pair` until it moved to v0.2.0
+  (2026-12-04).
 - `--allow-manage` no longer needs `--pair`: `ztop pair --manage` asks
   for a code that also grants token management, and the server refuses
   it unless it was started with `--allow-manage`.

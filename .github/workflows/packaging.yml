@@ -129,25 +129,33 @@ jobs:
         run: ruby -c packaging/homebrew/ztop.rb
       - name: Install the formula from this checkout
         run: |
-          # The real formula builds from the v0.1.2 git tag; the tag does
-          # not exist until release, so the CI check points the same
-          # formula at this checkout with a file:// git URL (decision
-          # 0058). The git download strategy defaults to a "master"
-          # branch when no branch is named, so the checkout names one.
-          # A pull request's checkout is a detached merge commit with
-          # no local branches at all, so the step makes its own branch
-          # at HEAD and points the formula at that: the same commit on
-          # a push to main and on a pull request. The formula lives in
-          # a local tap so that `brew upgrade` can find it again.
+          # The real formula builds a release tag, which does not exist
+          # until release, so the CI check points the same formula at
+          # this checkout with a file:// git URL (decision 0058). The
+          # url, tag and revision lines are replaced together, and the
+          # step fails if they are not found, so CI can never fall back
+          # to building the published tag. The git download strategy
+          # defaults to a "master" branch when no branch is named, so
+          # the checkout names one. A pull request's checkout is a
+          # detached merge commit with no local branches at all, so the
+          # step makes its own branch at HEAD and points the formula at
+          # that: the same commit on a push to main and on a pull
+          # request. The formula lives in a local tap so that
+          # `brew upgrade` can find it again.
           repo="$PWD"
           git -C "$repo" branch -f ztop-ci-build HEAD
           tap="$RUNNER_TEMP/ztop-tap"
           mkdir -p "$tap/Formula"
-          sed 's|url "https://github.com/BITS-Freeware/zTop.git", tag: "v0.1.2"|url "file://'"$repo"'", using: :git, branch: "ztop-ci-build"|' \
-            packaging/homebrew/ztop.rb > "$tap/Formula/ztop.rb"
+          ruby -e '
+            src = File.read(ARGV[0])
+            source = /^  url "https:\/\/github\.com\/BITS-Freeware\/zTop\.git",\n\s+tag:\s+"v[^"]+",\n\s+revision:\s+"\h{40}"\n/
+            abort "the formula has no url/tag/revision block to point at this checkout" unless src.match?(source)
+            File.write(ARGV[2], src.sub(source) { %(  url "file://#{ARGV[1]}", using: :git, branch: "ztop-ci-build"\n) })
+          ' packaging/homebrew/ztop.rb "$repo" "$tap/Formula/ztop.rb"
+          grep -q 'branch: "ztop-ci-build"' "$tap/Formula/ztop.rb"
           git -C "$tap" init -q
           git -C "$tap" add Formula
-          git -C "$tap" -c user.name=ci -c user.email=ci@ztop.dev commit -qm "ztop 0.1.2"
+          git -C "$tap" -c user.name=ci -c user.email=ci@ztop.dev commit -qm "ztop from this checkout"
           brew tap local/ztop "$tap"
           # A local tap must be trusted before its formulae load (older
           # brew versions have no such requirement; tolerate both).
@@ -173,10 +181,13 @@ jobs:
           # `brew tap` clones the tap into Homebrew's own tree, so the
           # version bump must land in the installed clone, not in the
           # source directory brew no longer reads; a bump only in the
-          # source leaves the clone at 0.1.2, the upgrade is a no-op,
-          # and the version check below fails.
+          # source leaves the clone at the formula's version, the
+          # upgrade is a no-op, and the version check below fails.
           tap_installed="$(brew --repository)/Library/Taps/local/homebrew-ztop"
-          sed -i '' 's/version "0.1.2"/version "0.1.3"/' "$tap_installed/Formula/ztop.rb"
+          current="$(sed -n 's/^  version "\(.*\)"$/\1/p' "$tap_installed/Formula/ztop.rb")"
+          [ -n "$current" ] || { echo "::error::the formula has no version line"; exit 1; }
+          next="$current.1"
+          sed -i '' "s/^  version \"$current\"$/  version \"$next\"/" "$tap_installed/Formula/ztop.rb"
           if brew upgrade --build-from-source local/ztop/ztop \
               > "$RUNNER_TEMP/brew-upgrade.log" 2>&1
           then
@@ -189,26 +200,33 @@ jobs:
             echo "::error title=brew upgrade ztop::${msg}"
             exit 1
           fi
-          brew list --versions ztop | grep -q 0.1.3
+          brew list --versions ztop | grep -qF " $next"
       - name: Start the agent as a service and pair a test client
         run: |
+          # The service prints no code; a client pairs the way a person
+          # does, with a code from `ztop pair` on standard input.
           brew services start ztop
           log="$(brew --prefix)/var/log/ztop-agent.log"
-          code=""
-          pin=""
-          for _ in 1 2 3 4 5 6 7 8 9 10; do
-            sleep 3
-            code="$(sed -n 's/^Pairing code: \([A-Za-z0-9]*\).*/\1/p' "$log" | head -1)"
-            pin="$(sed -n 's/^TLS fingerprint: \(SHA256:[0-9a-f]*\)$/\1/p' "$log" | head -1)"
-            [ -n "$code" ] && [ -n "$pin" ] && break
+          ztop="$(brew --prefix)/bin/ztop"
+          offer=""
+          for _ in $(seq 1 30); do
+            sleep 1
+            offer="$("$ztop" pair 2>&1)" && break
           done
+          code="$(printf '%s\n' "$offer" | sed -n 's/^Pairing code: \([A-Za-z0-9]*\) (valid.*/\1/p')"
+          pin="$(printf '%s\n' "$offer" | sed -n 's/^TLS fingerprint: \(SHA256:[0-9a-f]*\)$/\1/p')"
           if [ -z "$code" ] || [ -z "$pin" ]; then
-            echo "the service never printed a pairing code and fingerprint:" >&2
-            cat "$log" >&2
+            echo "ztop pair gave no code and fingerprint:" >&2
+            printf '%s\n' "$offer" >&2
+            cat "$log" >&2 || true
             brew services info ztop || true
             exit 1
           fi
-          "$(brew --prefix)/bin/ztop" connect --tls --pin "$pin" --code "$code" --once 127.0.0.1:7100
+          if grep -q '^Pairing code: ' "$log"; then
+            echo "the service printed a pairing code into its log" >&2
+            exit 1
+          fi
+          printf '%s\n' "$code" | "$ztop" connect --tls --pin "$pin" --code - --once 127.0.0.1:7100
       - name: Stop the service and uninstall
         run: |
           brew services stop ztop

@@ -10,6 +10,7 @@
 # (TLS + pairing, no --allow-control).
 #
 #     brew services start ztop     # run the agent at login
+#     ztop pair                    # a pairing code and the TLS fingerprint
 #     brew services stop ztop
 #     brew services info ztop      # where the agent's log lives
 
@@ -17,9 +18,9 @@ class Ztop < Formula
   desc "A lightweight system monitor for macOS and Linux"
   homepage "https://github.com/BITS-Freeware/zTop"
   url "https://github.com/BITS-Freeware/zTop.git",
-      tag:      "v0.1.2",
-      revision: "325b01e63646f60525c536710af86050a1aedcaa"
-  version "0.1.2"
+      tag:      "v0.2.0",
+      revision: "5c2a614c2262c15648dd7d3eb6a176dfbe9e1719"
+  version "0.2.0"
   license any_of: ["MIT", "Apache-2.0"]
 
   depends_on "rust" => :build
@@ -31,9 +32,9 @@ class Ztop < Formula
   end
 
   service do
-    # v0.1.2 has no `ztop pair`, so the service still prints a code at
-    # start. Drop --pair when the formula moves to a release that has it.
-    run [opt_bin/"ztop", "agent", "--tls", "--pair", "--no-advertise"]
+    # No --pair: the service prints no code into its log. Pair a client
+    # with `ztop pair`, run as the same user (decision 0079).
+    run [opt_bin/"ztop", "agent", "--tls", "--no-advertise"]
     keep_alive true
     log_path var/"log/ztop-agent.log"
     error_log_path var/"log/ztop-agent.log"
