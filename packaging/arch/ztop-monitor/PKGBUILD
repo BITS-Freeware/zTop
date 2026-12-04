@@ -6,7 +6,7 @@
 # package is ztop-monitor and conflicts with it. Build it from a checkout of this repository
 # with packaging/arch/makepkg-local.sh, or from a release tag with makepkg.
 pkgname=ztop-monitor
-pkgver=0.1.2
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Resource monitor for Macs and Linux machines, alone or as a fleet (terminal monitor, agent and hub)'
 arch=('x86_64' 'aarch64')

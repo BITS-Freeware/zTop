@@ -11,6 +11,8 @@ Updated after every working session.
 
 Newest first. One or two lines per session: what changed, what is next.
 
+- 2026-12-03: Release 0.2.0: the workspace, the desktop app's engine dependency, the Arch packages and both man pages move to 0.2.0, carrying the three reviews' fixes and `ztop pair`. Next: tag `v0.2.0`, publish the packages, then move the Homebrew formula to the tag and drop its `--pair`.
+
 - 2026-12-03: CodeQL for the engine (decision 0082): Rust, Actions, Python and Ruby on every pull request, push to main and weekly. Next: unchanged.
 
 - 2026-11-29 (third review): Fixed every finding of the third review, regression test first where CI can run one (decision 0079): write-progress deadlines and a per-peer connection cap; thread rows only on `?threads=1`, and remote control refuses thread ids; lossy `/proc` reads and the other Linux collector fixes; hub history bounds; `ztop pair` and a pairing socket, so services print no codes; codes off the command line; pin-matched token reuse; private token writes; per-peer guess spacing; TUI fixes (remote views, tags, pacing, tree, counts); desktop keyring migration and release-only hooks; upgrade restarts; CI pins and a weekly advisory run. macOS code was type-checked and linted from Linux only. Next: the Homebrew formula moves to the next release and drops `--pair`; the publisher passes `--valid-days`; the outside security review.

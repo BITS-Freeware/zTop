@@ -5,7 +5,7 @@
 # as Omarchy (decision 0076). Build it from a checkout of this repository with
 # packaging/arch/makepkg-local.sh, or from a release tag that has desktop/ with makepkg.
 pkgname=ztop-desktop
-pkgver=0.1.2
+pkgver=0.2.0
 pkgrel=1
 pkgdesc='Desktop app that watches a fleet of Macs and Linux machines through zTop agents and hubs'
 arch=('x86_64' 'aarch64')
