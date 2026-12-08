@@ -162,7 +162,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
-            flatpak flatpak-builder xvfb xauth x11-utils imagemagick dbus-x11
+            flatpak flatpak-builder elfutils xvfb xauth x11-utils imagemagick dbus-x11
       - run: SHOT=dist/ztop-desktop-flatpak.png desktop/packaging/flatpak/check-flatpak.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

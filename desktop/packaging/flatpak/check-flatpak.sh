@@ -3,8 +3,9 @@
 #
 # Builds zTop for Linux as a Flatpak from this checkout without the network (decision 0083),
 # installs it for this user, and checks that it starts under a virtual display and draws its
-# window. Needs flatpak, flatpak-builder, xvfb, x11-utils, imagemagick and a D-Bus session
-# tool (dbus-run-session); the GNOME runtime and SDK and the Rust extension come from Flathub.
+# window. Needs flatpak, flatpak-builder, elfutils (flatpak-builder strips with eu-strip),
+# xvfb, x11-utils, imagemagick and dbus-run-session; the GNOME runtime and SDK and the Rust
+# extension come from Flathub.
 # The window's picture goes to SHOT (default dist/ztop-desktop-flatpak.png).
 #
 #   desktop/packaging/flatpak/check-flatpak.sh
