@@ -4,7 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | yes |
+| 0.2.x | yes |
+| 0.1.x | no |
 
 ## Reporting a vulnerability
 
@@ -12,6 +13,15 @@ Use GitHub's private vulnerability reporting for this repository (the
 Security tab's "Report a vulnerability" button). Do not open a public issue
 for anything exploitable. Reports are read and fixed by the maintainer; you
 will be credited in the changelog if you want to be.
+
+This is also how the zTop apps take reports: the Mac and iPad app's
+repository is private, so name the app and its version in a report here.
+
+zTop has had no commissioned outside security review. It has had three
+whole-tree reviews, whose findings are fixed (decisions 0060 to 0064,
+0068 to 0073, 0078 and 0079), and CodeQL runs on every change (decision
+0082). Outside reports through this policy are how it is reviewed from
+here on (decision 0084).
 
 ## What zTop guarantees
 
