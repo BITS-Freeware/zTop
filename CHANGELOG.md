@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `ztop connect` follows `--readonly` instead of always running read-only, so signals and renice reach the remote agent as decision 0042 intended (the agent still needs `--allow-control` and a control token, and control needs `--tls`). The signal menu lists the agent's own signal numbers, and refuses when it can't read them, so a signal never goes out under this machine's numbering.
 - The Homebrew CI check builds the formula from the checkout under test. Its URL substitution had stopped matching the formula, so it built the published tag instead; it now fails if the substitution finds nothing.
 
 ### Security

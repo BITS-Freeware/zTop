@@ -147,6 +147,15 @@ Read the pairing code from the first line of
 .B \-\-once
 Read one sample, print a one-line summary, and exit: the non-interactive
 client for scripts and CI pairing checks.
+.PP
+Signals and renice act on the remote machine's processes, through the
+agent, and only when the agent runs with
+.B \-\-allow\-control
+and the token holds the control right; they need
+.BR \-\-tls .
+The signal menu lists the agent's own signal numbers. Give
+.B ztop \-\-readonly connect
+to watch without acting.
 .SH FILES
 .TP
 .BI ~/.config/ztop/

@@ -338,6 +338,13 @@ pub struct Ui {
     /// machine, where the same pid names a different process, so those
     /// are refused (audit F-02).
     pub remote: bool,
+    /// The signal menu's catalog, `(name, number)`, numbered as the
+    /// target machine numbers them: this machine's for a local run, the
+    /// agent's own (`GET /v1/control`) for `ztop connect`, since macOS
+    /// and Linux number STOP, TSTP and CONT differently. Empty when the
+    /// agent's catalog could not be read, and then the menu refuses
+    /// rather than guess.
+    pub signals: Vec<(String, i32)>,
     /// A Ctrl-L arrived: the event loop clears the screen so the next
     /// frame repaints everything.
     pub redraw_requested: bool,
@@ -383,6 +390,10 @@ impl Default for Ui {
             paused: false,
             readonly: false,
             remote: false,
+            signals: control::common_signals()
+                .iter()
+                .map(|(name, number)| ((*name).to_string(), *number))
+                .collect(),
             redraw_requested: false,
         }
     }
@@ -800,6 +811,10 @@ impl Ui {
             self.notice = Some(READ_ONLY_NOTICE.to_string());
             return;
         }
+        if kind == MenuKind::Signals && self.signals.is_empty() {
+            self.notice = Some(NO_SIGNAL_CATALOG_NOTICE.to_string());
+            return;
+        }
         if !self.targets().is_empty() {
             self.menu_kind = kind;
             self.menu = Some(0);
@@ -816,7 +831,7 @@ impl Ui {
     /// picker has no sample to count cores from.
     fn menu_len(&self) -> usize {
         match self.menu_kind {
-            MenuKind::Signals => control::common_signals().len(),
+            MenuKind::Signals => self.signals.len(),
             MenuKind::IoPriority => control::io_priority_options().len(),
             MenuKind::Affinity => self.sample.as_ref().map_or(0, |s| {
                 control::affinity_options(s.cpu.busy_percent.len()).len()
@@ -851,7 +866,7 @@ impl Ui {
     pub fn confirm_menu(&mut self) -> Option<Plan> {
         let selected = self.menu.take()?;
         let action = match self.menu_kind {
-            MenuKind::Signals => Control::Signal(control::common_signals()[selected].1),
+            MenuKind::Signals => Control::Signal(self.signals.get(selected)?.1),
             MenuKind::IoPriority => Control::IoPriority(control::io_priority_options()[selected].1),
             MenuKind::Affinity => {
                 let cores = self.sample.as_ref().map_or(0, |s| s.cpu.busy_percent.len());
@@ -1514,6 +1529,10 @@ pub struct RunFlags {
     pub sort: Option<SortKey>,
     /// Seconds between samples (`-d`), at least [`MIN_DELAY`].
     pub delay: Duration,
+    /// The signal menu's catalog when the target isn't this machine:
+    /// the remote agent's own numbering, or empty when it could not be
+    /// read. `None` uses this machine's.
+    pub signals: Option<Vec<(String, i32)>>,
 }
 
 /// The smallest refresh delay the event loop accepts: below it the loop
@@ -1726,6 +1745,9 @@ fn handle_key_with(ui: &mut Ui, collector: &mut dyn Collector, key: KeyEvent) ->
 /// `flags` and is used by the event loop directly.
 fn apply_flags(ui: &mut Ui, flags: &RunFlags) {
     ui.readonly = flags.readonly;
+    if let Some(signals) = &flags.signals {
+        ui.signals = signals.clone();
+    }
     if let Some(user) = &flags.user {
         ui.user_filter = Some(user.clone());
     }
@@ -1837,6 +1859,8 @@ impl Pacer {
 /// What a refused action says in the status line, shared by the signal
 /// menu and the plan executor.
 const READ_ONLY_NOTICE: &str = "read-only: signals and renice are disabled";
+const NO_SIGNAL_CATALOG_NOTICE: &str =
+    "no signals: the agent's signal list could not be read, so its numbers are unknown";
 
 /// What the environment, open-files and trace keys say in a remote view.
 const REMOTE_DETAIL_NOTICE: &str =
@@ -2613,7 +2637,7 @@ fn draw_menu(frame: &mut Frame, ui: &Ui, area: ratatui::layout::Rect) {
     let (title, rows): (&str, Vec<String>) = match ui.menu_kind {
         MenuKind::Signals => (
             "Send signal (Enter sends, Esc cancels)",
-            control::common_signals()
+            ui.signals
                 .iter()
                 .map(|(name, number)| format!("{name} ({number})"))
                 .collect(),
@@ -5292,6 +5316,53 @@ mod tests {
         assert!(err.contains("command"), "{err}");
     }
 
+    /// `ztop connect` hands the remote agent's catalog to the signal
+    /// menu, so a signal goes out under the target's own number: STOP
+    /// is 17 on macOS and 19 on Linux. An empty catalog (the agent's
+    /// list could not be read) refuses the menu instead of falling back
+    /// to this machine's numbers.
+    #[test]
+    fn the_signal_menu_uses_the_target_machines_numbers() {
+        let mut ui = ui_with(Some(sample()), None);
+        ui.cursor = Some(sample().processes[0].pid);
+        apply_flags(
+            &mut ui,
+            &RunFlags {
+                readonly: false,
+                user: None,
+                sort: None,
+                delay: Duration::from_secs(1),
+                signals: Some(vec![("STOP".to_string(), 17), ("TERM".to_string(), 15)]),
+            },
+        );
+        ui.open_menu();
+        assert_eq!(ui.menu, Some(0), "the menu opens");
+        assert_eq!(ui.menu_len(), 2);
+        let rows = render(&ui, 80, 24);
+        assert!(
+            rows.iter().any(|row| row.contains("> STOP (17)")),
+            "the agent's numbers show: {rows:?}"
+        );
+        let plan = ui.confirm_menu().expect("a plan");
+        assert_eq!(plan.action, Control::Signal(17));
+
+        let mut ui = ui_with(Some(sample()), None);
+        ui.cursor = Some(sample().processes[0].pid);
+        apply_flags(
+            &mut ui,
+            &RunFlags {
+                readonly: false,
+                user: None,
+                sort: None,
+                delay: Duration::from_secs(1),
+                signals: Some(Vec::new()),
+            },
+        );
+        ui.open_menu();
+        assert!(ui.menu.is_none(), "no catalog, no menu");
+        assert_eq!(ui.notice.as_deref(), Some(NO_SIGNAL_CATALOG_NOTICE));
+    }
+
     /// `-u`, `-s` and `--readonly` shape the first frame; `-d` becomes the
     /// event loop's poll timeout and `-t` feeds `Config.start_in_tree`,
     /// neither of which passes through here.
@@ -5305,6 +5376,7 @@ mod tests {
                 user: Some("alice".to_string()),
                 sort: Some(SortKey::Nice),
                 delay: Duration::from_secs(1),
+                signals: None,
             },
         );
         assert!(ui.readonly);
@@ -5322,6 +5394,7 @@ mod tests {
                 user: None,
                 sort: None,
                 delay: Duration::from_secs(1),
+                signals: None,
             },
         );
         assert!(!ui.readonly);
