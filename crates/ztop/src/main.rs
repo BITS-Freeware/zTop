@@ -180,8 +180,8 @@ enum Command {
     },
 }
 
-/// Build the run flags from the CLI; `readonly` is passed in so
-/// `connect` can force observation-only regardless of the flag.
+/// Build the run flags from the CLI; `readonly` is passed in so a caller
+/// can decide it apart from the flag.
 fn flags_from(cli: &Cli, readonly: bool) -> Result<ztop_tui::RunFlags, Box<dyn Error>> {
     // NaN compares false with everything and infinity (or a huge
     // value) does not fit a Duration, so both are refused here rather
@@ -203,7 +203,26 @@ fn flags_from(cli: &Cli, readonly: bool) -> Result<ztop_tui::RunFlags, Box<dyn E
             None => None,
         },
         delay,
+        signals: None,
     })
+}
+
+/// The run flags for `ztop connect` (decision 0042): `--readonly` works
+/// as it does locally, and unless it is given, the signal menu is
+/// numbered by the agent's own catalog, which `catalog` reads. A catalog
+/// that can't be read leaves the menu empty, so no signal goes out under
+/// this machine's numbers. The agent still decides every action by its
+/// own rules (`--allow-control` and the token's `control` right), and
+/// the collector refuses control without TLS.
+fn connect_flags(
+    cli: &Cli,
+    catalog: impl FnOnce() -> Result<Vec<(String, i32)>, ztop_core::collector::CollectError>,
+) -> Result<ztop_tui::RunFlags, Box<dyn Error>> {
+    let mut flags = flags_from(cli, cli.readonly)?;
+    if !flags.readonly {
+        flags.signals = Some(catalog().unwrap_or_default());
+    }
+    Ok(flags)
 }
 
 /// One gibibyte, for the `--once` summary line.
@@ -471,10 +490,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             ref code_file,
             once,
         }) => {
-            // A remote view is observation-only for now: signals and
-            // renice through the protocol come with the pairing work
-            // (decision 0003), and until then acting on a row would
-            // hit the local process table under the same pid.
             let mut config = ztop_tui::Config::load();
             if cli.no_color {
                 config.theme = ztop_tui::Theme::Mono;
@@ -482,7 +497,6 @@ fn run() -> Result<(), Box<dyn Error>> {
             if cli.tree {
                 config.start_in_tree = true;
             }
-            let flags = flags_from(&cli, true)?;
             let collector = if tls {
                 // The trust flow (decision 0041): pair with `--code`,
                 // otherwise reuse the saved token; a pin is always
@@ -527,6 +541,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             if once {
                 return connect_once(collector, target);
             }
+            // Signals and renice go to the agent through the collector
+            // (decision 0042), never to this machine's process table.
+            let flags = connect_flags(&cli, || collector.signal_catalog())?;
             // Fetched on its own thread, so an agent that stops answering
             // never freezes the keys for the fetch's whole timeout.
             let mut collector = ztop_core::collector::Background::new(collector)?;
@@ -564,6 +581,39 @@ mod tests {
         let cli = Cli::try_parse_from(["ztop", "--delay", "2.5"]).expect("parses");
         let flags = flags_from(&cli, false).expect("a normal delay");
         assert_eq!(flags.delay, std::time::Duration::from_millis(2500));
+    }
+
+    /// `ztop connect` used to run read-only whatever the flags said, so
+    /// remote control (decision 0042) could not be reached. It now
+    /// follows `--readonly`, numbers the signal menu by the agent's
+    /// catalog, and never reads the catalog for a read-only run.
+    #[test]
+    fn connect_follows_readonly_and_uses_the_agents_signal_numbers() {
+        let cli = Cli::try_parse_from(["ztop", "connect", "host-a:7100"]).expect("parses");
+        let flags = connect_flags(&cli, || Ok(vec![("STOP".to_string(), 17)])).expect("flags");
+        assert!(!flags.readonly);
+        assert_eq!(flags.signals, Some(vec![("STOP".to_string(), 17)]));
+
+        let cli =
+            Cli::try_parse_from(["ztop", "--readonly", "connect", "host-a:7100"]).expect("parses");
+        let flags =
+            connect_flags(&cli, || panic!("a read-only run reads no catalog")).expect("flags");
+        assert!(flags.readonly);
+        assert_eq!(flags.signals, None);
+
+        let cli = Cli::try_parse_from(["ztop", "connect", "host-a:7100"]).expect("parses");
+        let flags = connect_flags(&cli, || {
+            Err(ztop_core::collector::CollectError::Unavailable {
+                origin: "agent",
+                what: "an understandable signal catalog",
+            })
+        })
+        .expect("flags");
+        assert_eq!(
+            flags.signals,
+            Some(Vec::new()),
+            "an unreadable catalog leaves no signals"
+        );
     }
 
     #[test]
