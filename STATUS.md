@@ -2,15 +2,16 @@
 
 Updated after every working session.
 
-- **Current milestone:** zTop for Linux, L5 (packaging), after the 0.2.0 release.
-- **Last done:** release 0.2.0 (tagged `v0.2.0`): the apt repository serves it, and the Homebrew formula and the Arch PKGBUILDs build the tag (the PKGBUILDs are not on the AUR yet); before that, the third review's fixes (decision 0079), including `ztop pair`.
-- **Next step:** the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.2.0` tag (`packaging/arch/prepare-aur.sh`); the outside security review; L5; a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it; then the audit's low findings.
+- **Current milestone:** zTop for Linux is complete through L5 (packaging); next, the recorded runs on real hardware and the audit's low findings, then the next release.
+- **Last done:** L5 (decision 0083): a `ztop-desktop` .deb for amd64 and arm64, a Flatpak manifest built offline, the app's own icon and AppStream metadata, each installed and started under a test display in CI; before that, release 0.2.0.
+- **Next step:** the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.2.0` tag (`packaging/arch/prepare-aur.sh`); the outside security review; a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it; then the audit's low findings. With the next release, the Arch `ztop-desktop` package installs the new icon and metadata.
 - **Blocked on:** nothing.
 
 ## Log
 
 Newest first. One or two lines per session: what changed, what is next.
 
+- 2026-12-08 (L5): zTop for Linux packages (decision 0083): `desktop/packaging/build-deb.sh` builds a `ztop-desktop` .deb on Ubuntu 24.04 (libadwaita 1.5) for amd64 and arm64, recommending `ztop` for the apt source; `check-deb.sh` installs it with apt in a clean `ubuntu:24.04` container, starts it from its desktop entry under Xvfb and purges it. The Flatpak manifest (GNOME 51) builds offline from `cargo-sources.json`, which `cargo-sources.py` writes from `desktop/Cargo.lock` and `check.sh` keeps in step; `check-flatpak.sh` builds, installs and starts it. New icon and AppStream metadata. All of it in the Desktop workflow. Next: the AUR upload; the recorded hardware runs.
 - 2026-12-08 (advisory): `serde_json` 1.0.154 to 1.0.157 in all three lockfiles clears RUSTSEC-2026-0649, -0650, and -0659, which failed `cargo deny check advisories`; both workspaces now require `serde_json` 1.0.157 or later. It arrives directly and through `axum` and `sqlx`. Next: unchanged.
 - 2026-12-06: Status brought up to date after 0.2.0: `v0.2.0` is tagged, the apt repository serves 0.2.0 with a `Valid-Until` date, and the Homebrew formula and the Arch PKGBUILDs build the tag. The Arch packages are not on the AUR yet. Next: the first AUR upload, then the outside security review.
 - 2026-12-04: Homebrew moves to v0.2.0: the formula builds the tag, and its service drops `--pair` (pair with `ztop pair`). The Homebrew CI check now really builds the checkout: its URL substitution had stopped matching the three-line url/tag/revision block, so it built the published tag; it now fails when nothing matches, and pairs the service through `ztop pair`. Next: the Arch package moves to the tag; the outside security review.

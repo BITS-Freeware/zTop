@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# zTop for Linux as a Flatpak (decision 0083). Build it from a checkout:
+#
+#   flatpak-builder --user --install --force-clean build-flatpak \
+#     desktop/packaging/flatpak/dev.ztop.Desktop.yml
+#
+# The build has no network: every crate comes from cargo-sources.json, which
+# cargo-sources.py writes from desktop/Cargo.lock.
+id: dev.ztop.Desktop
+runtime: org.gnome.Platform
+runtime-version: '51'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: ztop-desktop
+finish-args:
+  # Agents and hubs are reached over the network, and Bonjour finds them on the LAN.
+  - --share=network
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+  # Pairing tokens go to the desktop keyring through libsecret, which uses the Secret portal
+  # inside the sandbox, and alerts go through the notification portal: neither needs a hole.
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/ztop-desktop/cargo
+    CARGO_NET_OFFLINE: 'true'
+modules:
+  - name: ztop-desktop
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --locked --offline --manifest-path desktop/Cargo.toml -p ztop-desktop
+      - install -Dm755 desktop/target/release/ztop-desktop /app/bin/ztop-desktop
+      - install -Dm644 desktop/packaging/dev.ztop.Desktop.desktop /app/share/applications/dev.ztop.Desktop.desktop
+      - install -Dm644 desktop/packaging/dev.ztop.Desktop.metainfo.xml /app/share/metainfo/dev.ztop.Desktop.metainfo.xml
+      - install -Dm644 desktop/packaging/icons/dev.ztop.Desktop.svg /app/share/icons/hicolor/scalable/apps/dev.ztop.Desktop.svg
+    sources:
+      - type: dir
+        path: ../../..
+        skip:
+          - .git
+          - target
+          - desktop/target
+          - build-flatpak
+          - .flatpak-builder
+          - dist
+      - cargo-sources.json

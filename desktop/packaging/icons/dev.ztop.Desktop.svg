@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<!-- zTop for Linux: a monitor face with a load trace over three meters. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b3440"/>
+      <stop offset="1" stop-color="#171c23"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="12" width="112" height="104" rx="22" fill="#0e1217"/>
+  <rect x="8" y="8" width="112" height="104" rx="22" fill="url(#face)"/>
+  <rect x="24" y="72" width="16" height="28" rx="4" fill="#3ddc97"/>
+  <rect x="48" y="58" width="16" height="42" rx="4" fill="#f5c542"/>
+  <rect x="72" y="80" width="16" height="20" rx="4" fill="#3ddc97"/>
+  <rect x="96" y="66" width="8" height="34" rx="4" fill="#5aa9ff"/>
+  <polyline points="22,44 38,44 46,24 56,52 66,34 76,42 106,42"
+            fill="none" stroke="#e9eef4" stroke-width="6"
+            stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

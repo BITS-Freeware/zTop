@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+<component type="desktop-application">
+  <id>dev.ztop.Desktop</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>zTop</name>
+  <summary>Watch a fleet of Macs and Linux machines</summary>
+  <developer id="dev.ztop">
+    <name>Bristlecone IT Services</name>
+  </developer>
+  <description>
+    <p>
+      zTop shows the machines you run zTop agents and hubs on: CPU, memory,
+      load, disks, network, temperatures and fans, and their processes, live
+      and with history.
+    </p>
+    <ul>
+      <li>Find agents nearby with Bonjour, or add one by address</li>
+      <li>Pair once; every connection after that is pinned TLS</li>
+      <li>Read a whole fleet through one hub</li>
+      <li>Alerts when a host is down, busy or short of memory or disk</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">dev.ztop.Desktop.desktop</launchable>
+  <provides>
+    <binary>ztop-desktop</binary>
+  </provides>
+  <url type="homepage">https://github.com/BITS-Freeware/zTop</url>
+  <url type="bugtracker">https://github.com/BITS-Freeware/zTop/issues</url>
+  <categories>
+    <category>System</category>
+    <category>Monitor</category>
+  </categories>
+  <requires>
+    <display_length compare="ge">360</display_length>
+  </requires>
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.2.0" date="2026-12-04"/>
+  </releases>
+</component>
