@@ -38,6 +38,9 @@ done
 step "apt installs it on a clean machine, with what it recommends, as people install it"
 # GTK's recommended packages include the SVG loader that draws its symbolic icons. `ztop` is
 # recommended too but isn't in this machine's sources, so apt leaves it out.
+# Fresh package lists first, as on any machine: an old list can name versions the mirror has
+# already replaced.
+apt-get update -qq
 apt-get install -y -qq "$DEB" >/dev/null
 command -v ztop-desktop >/dev/null || fail "ztop-desktop isn't on PATH"
 desktop-file-validate /usr/share/applications/$ID.desktop
