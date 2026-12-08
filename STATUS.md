@@ -2,9 +2,9 @@
 
 Updated after every working session.
 
-- **Current milestone:** zTop for Linux, L5 (packaging), after the 0.1.2 release.
-- **Last done:** the third review's fixes (decision 0079), including `ztop pair`; before that, zTop for Linux L2 to L4 (decisions 0077, 0067, 0075).
-- **Next step:** the next release, with the Homebrew formula moved to it and its `--pair` dropped; the publisher passing `--valid-days` to `build-apt-repo.sh`; the outside security review; L5; a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it; then the audit's low findings.
+- **Current milestone:** zTop for Linux, L5 (packaging), after the 0.2.0 release.
+- **Last done:** release 0.2.0 (tagged `v0.2.0`): the apt repository serves it, and the Homebrew formula and the Arch PKGBUILDs build the tag (the PKGBUILDs are not on the AUR yet); before that, the third review's fixes (decision 0079), including `ztop pair`.
+- **Next step:** the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.2.0` tag (`packaging/arch/prepare-aur.sh`); the outside security review; L5; a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it; then the audit's low findings.
 - **Blocked on:** nothing.
 
 ## Log
@@ -12,6 +12,7 @@ Updated after every working session.
 Newest first. One or two lines per session: what changed, what is next.
 
 - 2026-12-08 (advisory): `serde_json` 1.0.154 to 1.0.157 in all three lockfiles clears RUSTSEC-2026-0649, -0650, and -0659, which failed `cargo deny check advisories`; both workspaces now require `serde_json` 1.0.157 or later. It arrives directly and through `axum` and `sqlx`. Next: unchanged.
+- 2026-12-06: Status brought up to date after 0.2.0: `v0.2.0` is tagged, the apt repository serves 0.2.0 with a `Valid-Until` date, and the Homebrew formula and the Arch PKGBUILDs build the tag. The Arch packages are not on the AUR yet. Next: the first AUR upload, then the outside security review.
 - 2026-12-04: Homebrew moves to v0.2.0: the formula builds the tag, and its service drops `--pair` (pair with `ztop pair`). The Homebrew CI check now really builds the checkout: its URL substitution had stopped matching the three-line url/tag/revision block, so it built the published tag; it now fails when nothing matches, and pairs the service through `ztop pair`. Next: the Arch package moves to the tag; the outside security review.
 - 2026-12-03: Release 0.2.0: the workspace, the desktop app's engine dependency, the Arch packages and both man pages move to 0.2.0, carrying the three reviews' fixes and `ztop pair`. Next: tag `v0.2.0`, publish the packages, then move the Homebrew formula to the tag and drop its `--pair`.
 
