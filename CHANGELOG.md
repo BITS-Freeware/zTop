@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The Homebrew CI check builds the formula from the checkout under test. Its URL substitution had stopped matching the formula, so it built the published tag instead; it now fails if the substitution finds nothing.
 
+### Security
+
+- `serde_json` moves to 1.0.157, past RUSTSEC-2026-0649 (a `RawValue` read from a map skips validation), RUSTSEC-2026-0650 (a crafted `Value` input can overflow the stack), and RUSTSEC-2026-0659 (a `bool` map key can produce a non-UTF-8 error). Every workspace now requires at least 1.0.157.
+
 ## [0.2.0] - 2026-12-03
 
 ### Added
