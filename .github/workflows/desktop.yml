@@ -34,7 +34,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libgtk-4-dev libadwaita-1-dev libsecret-1-dev \
-            xvfb xauth dbus-x11 gnome-keyring libsecret-tools
+            xvfb xauth dbus-x11 gnome-keyring libsecret-tools \
+            desktop-file-utils appstream python3
       - run: desktop/scripts/check.sh
 
   arch:
@@ -52,7 +53,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed base-devel git rust cargo-deny \
             gtk4 libadwaita libsecret gnome-keyring xorg-server-xvfb xorg-xauth \
-            namcap desktop-file-utils
+            namcap desktop-file-utils appstream python
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
@@ -64,3 +65,108 @@ jobs:
           su builder -c 'cd /home/builder/src && desktop/scripts/check.sh'
       - name: Build, lint, install and remove ztop-desktop
         run: packaging/arch/check-arch.sh ztop-desktop
+
+  deb:
+    # zTop for Linux as a .deb (desktop/packaging, decision 0083), built natively for each
+    # architecture on Ubuntu 24.04, the oldest release with libadwaita 1.5.
+    name: Desktop .deb ${{ matrix.arch }} (build)
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Install build tools and the GTK, libadwaita and libsecret headers
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            git curl ca-certificates build-essential pkg-config dpkg-dev librsvg2-bin \
+            libgtk-4-dev libadwaita-1-dev libsecret-1-dev
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # the build number is the commit count
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
+        with:
+          key: desktop-deb-${{ matrix.arch }}
+          workspaces: desktop -> target
+      - name: Build the package
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          desktop/packaging/build-deb.sh --out dist
+          dpkg-deb -I dist/ztop-desktop_*.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ztop-desktop-linux-${{ matrix.arch }}
+          path: dist/ztop-desktop_*
+          if-no-files-found: error
+          retention-days: 30
+
+  deb-check:
+    # The package on a clean Ubuntu 24.04 that never built it: install with apt, start the app
+    # from its desktop entry under a virtual display, then purge (L5's done-when).
+    name: Desktop .deb ${{ matrix.arch }} (clean install)
+    needs: deb
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Install the test display and the metadata validators
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            xvfb xauth x11-utils imagemagick dbus desktop-file-utils appstream
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ztop-desktop-linux-${{ matrix.arch }}
+          path: dist
+      - run: SHOT=dist/ztop-desktop-${{ matrix.arch }}.png desktop/packaging/check-deb.sh dist/ztop-desktop_*_${{ matrix.arch }}.deb
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ztop-desktop-started-${{ matrix.arch }}
+          path: dist/ztop-desktop-${{ matrix.arch }}.png
+          if-no-files-found: error
+          retention-days: 14
+
+  flatpak:
+    # zTop for Linux as a Flatpak (desktop/packaging/flatpak, decision 0083), built from this
+    # checkout without the network, installed, and started under a virtual display.
+    name: Desktop Flatpak (x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          persist-credentials: false
+      - name: flatpak, flatpak-builder and the test display
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            flatpak flatpak-builder xvfb xauth x11-utils imagemagick dbus-x11
+      - run: SHOT=dist/ztop-desktop-flatpak.png desktop/packaging/flatpak/check-flatpak.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ztop-desktop-flatpak-started
+          path: dist/ztop-desktop-flatpak.png
+          if-no-files-found: error
+          retention-days: 14

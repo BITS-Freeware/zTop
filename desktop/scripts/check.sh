@@ -38,6 +38,8 @@ run fmt cargo fmt --manifest-path desktop/Cargo.toml --all --check
 run clippy cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
 run build cargo build --manifest-path desktop/Cargo.toml
 run deny cargo deny --manifest-path desktop/Cargo.toml check
+run flatpak-sources python3 -I desktop/packaging/flatpak/cargo-sources.py --check
+run packaging-metadata sh -c 'desktop-file-validate desktop/packaging/dev.ztop.Desktop.desktop && appstreamcli validate --no-net desktop/packaging/dev.ztop.Desktop.metainfo.xml'
 
 KEYHOME="$(mktemp -d)"
 trap 'rm -rf "$KEYHOME"' EXIT
