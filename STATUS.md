@@ -11,6 +11,7 @@ Updated after every working session.
 
 Newest first. One or two lines per session: what changed, what is next.
 
+- 2026-12-08 (advisory): `serde_json` 1.0.154 to 1.0.157 in all three lockfiles clears RUSTSEC-2026-0649, -0650, and -0659, which failed `cargo deny check advisories`; both workspaces now require `serde_json` 1.0.157 or later. It arrives directly and through `axum` and `sqlx`. Next: unchanged.
 - 2026-12-04: Homebrew moves to v0.2.0: the formula builds the tag, and its service drops `--pair` (pair with `ztop pair`). The Homebrew CI check now really builds the checkout: its URL substitution had stopped matching the three-line url/tag/revision block, so it built the published tag; it now fails when nothing matches, and pairs the service through `ztop pair`. Next: the Arch package moves to the tag; the outside security review.
 - 2026-12-03: Release 0.2.0: the workspace, the desktop app's engine dependency, the Arch packages and both man pages move to 0.2.0, carrying the three reviews' fixes and `ztop pair`. Next: tag `v0.2.0`, publish the packages, then move the Homebrew formula to the tag and drop its `--pair`.
 
