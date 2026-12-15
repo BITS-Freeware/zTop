@@ -5,7 +5,7 @@ Updated after every working session.
 - **Current milestone:** zTop for Linux is complete through L5 (packaging); next, the recorded runs on real hardware and the audit's low findings, then the next release.
 - **Last done:** L5 (decision 0083): a `ztop-desktop` .deb for amd64 and arm64, a Flatpak manifest built offline, the app's own icon and AppStream metadata, each installed and started under a test display in CI; before that, release 0.2.0.
 - **Next step:** the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.2.0` tag (`packaging/arch/prepare-aur.sh`); a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it; then the two Linux sample assemblers (fixture and live) as one, the last architecture item of the first audit. With the next release, the Arch `ztop-desktop` package installs the new icon and metadata.
-- **Blocked on:** nothing.
+- **Blocked on:** the first AUR upload: the AUR is not accepting new account registrations (2026-12-15), so the account to upload from waits until it reopens.
 
 ## Log
 
