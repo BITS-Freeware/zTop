@@ -10,6 +10,7 @@
 
 use crate::model::*;
 use crate::power;
+use std::collections::HashMap;
 use std::time::Instant;
 
 // ── CoreFoundation opaque types ──────────────────────────────────────
@@ -97,12 +98,12 @@ unsafe extern "C" {
     fn CFArrayGetTypeID() -> CFTypeID;
 
     // IORegistry (GPU busy, decision 0033)
-    fn IORegistryEntryCreateCFProperties(
+    fn IORegistryEntryCreateCFProperty(
         entry: io_service_t,
-        properties: *mut CFMutableDictionaryRef,
+        key: CFStringRef,
         allocator: CFAllocatorRef,
         options: u32,
-    ) -> kern_return_t;
+    ) -> CFTypeRef;
     fn CFNumberGetValue(
         number: CFTypeRef,
         the_type: i32,
@@ -119,6 +120,8 @@ const KCFSTR_ENCODING_UTF8: u32 = 0x0800_0100;
 const SMC_INDEX: u32 = 2;
 const SMC_CMD_READ_BYTES: u8 = 5;
 const SMC_CMD_READ_KEYINFO: u8 = 9;
+/// The SMC's answer for a key the machine does not have.
+const SMC_KEY_NOT_FOUND: u8 = 0x84;
 const KERN_SUCCESS: kern_return_t = 0;
 
 // ── SMCKeyData layout (canonical smc-command, probe18-verified) ──────
@@ -166,6 +169,10 @@ fn smc_size_fits(size: u32) -> bool {
 #[derive(Debug)]
 struct SmcConn {
     conn: io_connect_t,
+    /// Size and type of each key asked for, `None` for a key this Mac
+    /// does not have. They never change while the machine runs, and
+    /// asking again doubles the calls a reading takes.
+    keys: HashMap<u32, Option<(u32, u32)>>,
 }
 
 impl Drop for SmcConn {
@@ -207,7 +214,10 @@ impl SmcConn {
         if kr != KERN_SUCCESS || conn == 0 {
             return None;
         }
-        Some(SmcConn { conn })
+        Some(SmcConn {
+            conn,
+            keys: HashMap::new(),
+        })
     }
 
     fn keycode(key: &str) -> u32 {
@@ -215,13 +225,15 @@ impl SmcConn {
         ((b[0] as u32) << 24) | ((b[1] as u32) << 16) | ((b[2] as u32) << 8) | (b[3] as u32)
     }
 
-    /// Read key bytes + dataType. Returns None if key doesn't exist.
-    fn read_bytes(&self, key: &str) -> Option<(u32, Vec<u8>)> {
+    /// The size and type of a key, asked of the SMC once.
+    fn key_info(&mut self, key_code: u32) -> Option<(u32, u32)> {
+        if let Some(known) = self.keys.get(&key_code) {
+            return *known;
+        }
         // The keyinfo response overwrites the request struct in place and
-        // does not echo the key back, so the key code must be carried in a
-        // local and set on both requests (smc-command uses two structs for
-        // the same reason).
-        let key_code = Self::keycode(key);
+        // does not echo the key back, so the read that follows sets the
+        // key code again (smc-command uses two structs for the same
+        // reason).
         let mut kd = SMCKeyData::new();
         kd.key = key_code;
         kd.data8 = SMC_CMD_READ_KEYINFO as i8;
@@ -236,7 +248,15 @@ impl SmcConn {
                 &mut out_size,
             )
         };
-        if kr != KERN_SUCCESS || kd.result != 0 {
+        if kr != KERN_SUCCESS {
+            return None;
+        }
+        if kd.result != 0 {
+            // Only a missing key stays missing; any other refusal may
+            // pass, so it is asked again.
+            if kd.result.cast_unsigned() == SMC_KEY_NOT_FOUND {
+                self.keys.insert(key_code, None);
+            }
             return None;
         }
         // keyInfo fields are host-order u32s: dataSize is little-endian,
@@ -245,9 +265,15 @@ impl SmcConn {
         let dt = u32::from_le_bytes(kd.key_info[4..8].try_into().ok()?);
         // The answer has room for 32 bytes; a key that claims more would
         // index past it and panic the sampler (audit F-16).
-        if !smc_size_fits(size) {
-            return None;
-        }
+        let info = smc_size_fits(size).then_some((size, dt));
+        self.keys.insert(key_code, info);
+        info
+    }
+
+    /// Read key bytes + dataType. Returns None if key doesn't exist.
+    fn read_bytes(&mut self, key: &str) -> Option<(u32, Vec<u8>)> {
+        let key_code = Self::keycode(key);
+        let (size, dt) = self.key_info(key_code)?;
 
         // Now read the actual bytes; the request carries the expected
         // size in keyInfo.dataSize (probe18).
@@ -311,13 +337,13 @@ impl SmcConn {
     }
 
     /// Read a single SMC key, decode to f64. Returns None if key missing/unreadable.
-    fn read_key(&self, key: &str) -> Option<f64> {
+    fn read_key(&mut self, key: &str) -> Option<f64> {
         let (dt, bytes) = self.read_bytes(key)?;
         Self::decode_value(dt, &bytes)
     }
 
     /// Read all configured SMC sensors.
-    fn read_sensors(&self, sensors: &mut Sensors) {
+    fn read_sensors(&mut self, sensors: &mut Sensors) {
         // Temperatures
         let temp_keys = [
             ("TCMb", "CPU composite"),
@@ -605,18 +631,14 @@ impl GpuUtil {
     /// first sample — no delta priming.
     fn busy_percent(&self) -> Option<f64> {
         unsafe {
-            let mut props: CFMutableDictionaryRef = std::ptr::null_mut();
-            let kr =
-                IORegistryEntryCreateCFProperties(self.service, &mut props, std::ptr::null(), 0);
-            if kr != KERN_SUCCESS || props.is_null() {
-                return None;
-            }
+            // Only the one property is copied out: the entry's others are
+            // large, and this runs every sample.
             let perf_key = CFStringCreateWithCString(
                 std::ptr::null(),
                 c"PerformanceStatistics".as_ptr() as *const _,
                 KCFSTR_ENCODING_UTF8,
             );
-            let perf = CFDictionaryGetValue(props, perf_key);
+            let perf = IORegistryEntryCreateCFProperty(self.service, perf_key, std::ptr::null(), 0);
             CFRelease(perf_key as CFTypeRef);
             let read = if perf.is_null() {
                 None
@@ -643,9 +665,11 @@ impl GpuUtil {
                     }
                 }
             };
-            // The properties dictionary is ours; the values referenced
-            // from it are not, so only it is released.
-            CFRelease(props as CFTypeRef);
+            // The dictionary is ours; the values referenced from it are
+            // not, so only it is released.
+            if !perf.is_null() {
+                CFRelease(perf);
+            }
             read
         }
     }
@@ -719,7 +743,7 @@ impl MacOsPower {
     /// sources stay unavailable.
     pub fn sample(&mut self, sensors: &mut Sensors, silicon: &mut AppleSilicon, timestamp_ms: u64) {
         // SMC sensors (temps, fans, system power)
-        if let Some(ref smc) = self.smc {
+        if let Some(ref mut smc) = self.smc {
             smc.read_sensors(sensors);
         }
 

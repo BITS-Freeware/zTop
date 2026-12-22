@@ -12,13 +12,13 @@
 //! transport decision (0003).
 
 pub mod auth;
+mod history;
 pub mod notice;
 pub mod pair_socket;
 pub mod tls;
 // The accept loop the agent and the hub serve through (decision 0064).
 pub mod serving;
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -33,6 +33,8 @@ use axum::{Json, Router};
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use ztop_core::model::{Process, Sample};
+
+use history::{Answer, History, Window};
 
 /// The protocol version served under `/v1`. Grows when a change breaks
 /// older clients; the client checks it before trusting any payload.
@@ -82,11 +84,15 @@ pub struct AgentState {
     /// The ring keeps samples without their process lists: a full
     /// process table per second for an hour would cost hundreds of
     /// megabytes, and every reader of the history draws charts from
-    /// the host-wide metrics. The latest sample stays whole in
-    /// `latest` for `/v1/sample` and `/v1/processes`.
-    history: Mutex<VecDeque<Sample>>,
-    latest: Mutex<Option<Sample>>,
-    sender: tokio::sync::broadcast::Sender<Sample>,
+    /// the host-wide metrics. What it keeps is packed, because even
+    /// those cost more than the agent's memory budget as they are
+    /// (decision 0085). The latest sample stays whole in `latest` for
+    /// `/v1/sample` and `/v1/processes`.
+    history: Mutex<History>,
+    /// The latest sample, shared with every answer being written and
+    /// every stream: on a busy host it is most of a megabyte.
+    latest: Mutex<Option<Arc<Sample>>>,
+    sender: tokio::sync::broadcast::Sender<Arc<Sample>>,
     /// Pairing and tokens; `Mutex` because pair and revoke mutate.
     pub auth: Mutex<auth::Auth>,
     /// Whether `/v1` routes (except pairing) demand a bearer token.
@@ -120,7 +126,7 @@ impl Default for AgentState {
         // (decision 0036) rather than buffered unboundedly.
         let (sender, _) = tokio::sync::broadcast::channel(16);
         Self {
-            history: Mutex::new(VecDeque::with_capacity(FULL_RESOLUTION.min(1024))),
+            history: Mutex::new(History::new(FULL_RESOLUTION)),
             latest: Mutex::new(None),
             sender,
             auth: Mutex::new(auth::Auth::in_memory()),
@@ -136,24 +142,15 @@ impl Default for AgentState {
 
 impl AgentState {
     /// Push one sample, dropping the oldest past the ring's bound.
-    pub fn push(&self, sample: Sample) {
-        let light = Sample {
-            processes: Vec::new(),
-            ..sample.clone()
-        };
-        {
-            let mut ring = self.history.lock().expect("history lock");
-            if ring.len() == FULL_RESOLUTION {
-                ring.pop_front();
-            }
-            ring.push_back(light);
-        }
+    pub fn push(&self, sample: impl Into<Arc<Sample>>) {
+        let sample = sample.into();
+        self.history.lock().expect("history lock").push(&sample);
         *self.latest.lock().expect("latest lock") = Some(sample);
     }
 
     /// The latest sample, process list included, if the sampler has
     /// produced one yet.
-    pub fn latest(&self) -> Option<Sample> {
+    pub fn latest(&self) -> Option<Arc<Sample>> {
         self.latest.lock().expect("latest lock").clone()
     }
 
@@ -188,17 +185,13 @@ impl AgentState {
     }
 
     /// Samples taken within the last `seconds` seconds, oldest first.
-    pub fn since(&self, seconds: u64) -> Vec<Sample> {
-        let ring = self.history.lock().expect("history lock");
+    fn since(&self, seconds: u64) -> Window {
         let from = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|age| age.as_millis() as u64)
             .unwrap_or(0)
             .saturating_sub(seconds.saturating_mul(1000));
-        ring.iter()
-            .filter(|sample| sample.timestamp_ms >= from)
-            .cloned()
-            .collect()
+        self.history.lock().expect("history lock").since(from)
     }
 }
 
@@ -225,9 +218,12 @@ impl ThreadsQuery {
 
 /// `sample` as a client that did or did not ask for thread rows gets
 /// it.
-pub fn for_client(mut sample: Sample, threads: bool) -> Sample {
-    if !threads {
-        sample.processes.retain(|process| !process.is_thread);
+pub fn for_client(sample: impl Into<Arc<Sample>>, threads: bool) -> Arc<Sample> {
+    let mut sample = sample.into();
+    if !threads && sample.processes.iter().any(|process| process.is_thread) {
+        Arc::make_mut(&mut sample)
+            .processes
+            .retain(|process| !process.is_thread);
     }
     sample
 }
@@ -415,7 +411,7 @@ pub async fn serve(
     }
     let (sender, _) = tokio::sync::broadcast::channel(16);
     let state = Arc::new(AgentState {
-        history: Mutex::new(VecDeque::with_capacity(FULL_RESOLUTION.min(1024))),
+        history: Mutex::new(History::new(FULL_RESOLUTION)),
         latest: Mutex::new(None),
         sender,
         auth: Mutex::new(auth),
@@ -855,6 +851,7 @@ fn tick<C: ztop_core::collector::Collector>(collector: &mut C, state: &AgentStat
             {
                 eprintln!("ztop-agent: sampling works again");
             }
+            let sample = Arc::new(sample);
             state.push(sample.clone());
             let _ = state.sender.send(sample);
         }
@@ -878,7 +875,7 @@ async fn snapshot(State(state): State<Arc<AgentState>>, query: Query<ThreadsQuer
         Some(sample) => Json(Envelope {
             protocol: PROTOCOL_VERSION,
             body: SnapshotBody {
-                sample: for_client(sample, threads),
+                sample: &for_client(sample, threads),
             },
         })
         .into_response(),
@@ -887,8 +884,8 @@ async fn snapshot(State(state): State<Arc<AgentState>>, query: Query<ThreadsQuer
 }
 
 #[derive(Debug, Serialize)]
-struct SnapshotBody {
-    sample: Sample,
+struct SnapshotBody<'a> {
+    sample: &'a Sample,
 }
 
 /// `GET /v1/processes`: the latest sample's process list, without
@@ -901,7 +898,7 @@ async fn processes(State(state): State<Arc<AgentState>>, query: Query<ThreadsQue
             protocol: PROTOCOL_VERSION,
             body: ProcessesBody {
                 count: sample.processes.len(),
-                processes: sample.processes,
+                processes: &sample.processes,
             },
         })
         .into_response(),
@@ -910,9 +907,9 @@ async fn processes(State(state): State<Arc<AgentState>>, query: Query<ThreadsQue
 }
 
 #[derive(Debug, Serialize)]
-struct ProcessesBody {
+struct ProcessesBody<'a> {
     count: usize,
-    processes: Vec<Process>,
+    processes: &'a [Process],
 }
 
 /// `GET /v1/history?seconds=N`: samples from the last `N` seconds,
@@ -934,35 +931,11 @@ async fn history(State(state): State<Arc<AgentState>>, query: Query<HistoryQuery
         )
             .into_response();
     };
-    let reader = state.clone();
-    let built = tokio::task::spawn_blocking(move || {
-        serde_json::to_vec(&Envelope {
-            protocol: PROTOCOL_VERSION,
-            body: HistoryBody {
-                seconds,
-                samples: reader.since(seconds),
-            },
-        })
-    })
-    .await;
-    match built {
-        Ok(Ok(bytes)) => (
-            [(axum::http::header::CONTENT_TYPE, "application/json")],
-            serving::held_body(bytes, slot),
-        )
-            .into_response(),
-        _ => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "history answer failed to build",
-        )
-            .into_response(),
-    }
-}
-
-#[derive(Debug, Serialize)]
-struct HistoryBody {
-    seconds: u64,
-    samples: Vec<Sample>,
+    (
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        axum::body::Body::new(Answer::new(seconds, state.since(seconds), slot)),
+    )
+        .into_response()
 }
 
 fn no_sample_yet() -> Response {
@@ -1020,13 +993,13 @@ async fn stream_loop(state: Arc<AgentState>, mut socket: WebSocket, threads: boo
 
 async fn send_sample(
     socket: &mut WebSocket,
-    sample: &Sample,
+    sample: &Arc<Sample>,
     threads: bool,
 ) -> Result<(), axum::Error> {
     let text = serde_json::to_string(&Envelope {
         protocol: PROTOCOL_VERSION,
         body: SnapshotBody {
-            sample: for_client(sample.clone(), threads),
+            sample: &for_client(sample.clone(), threads),
         },
     })
     .expect("a sample serializes");
@@ -1487,7 +1460,7 @@ mod tests {
         assert_eq!(state.latest(), None);
         let sample = a_sample_with_processes(2);
         state.push(sample.clone());
-        assert_eq!(state.latest(), Some(sample));
+        assert_eq!(state.latest().as_deref(), Some(&sample));
     }
 
     #[test]
@@ -1500,7 +1473,7 @@ mod tests {
         assert_eq!(state.latest().map(|s| s.processes.len()), Some(50));
         let ring = state.history.lock().expect("lock");
         assert_eq!(ring.len(), 2);
-        assert!(ring.iter().all(|s| s.processes.is_empty()));
+        assert!(ring.since(0).all(|s| s.processes.is_empty()));
     }
 
     /// A collector whose samples fail until told otherwise.
@@ -1773,18 +1746,19 @@ mod tests {
     #[test]
     fn the_ring_drops_its_oldest_past_the_bound() {
         let state = Arc::new(AgentState::default());
-        for i in 0..FULL_RESOLUTION as u64 + 5 {
+        for i in 0..FULL_RESOLUTION as u64 + 65 {
             let mut sample = a_sample();
             sample.timestamp_ms = i;
             state.push(sample);
         }
+        // The ring forgets a block of samples at a time, so it may hold
+        // a few more than its bound but never fewer.
         let ring = state.history.lock().expect("lock");
-        assert_eq!(ring.len(), FULL_RESOLUTION);
-        assert_eq!(ring.front().map(|s| s.timestamp_ms), Some(5));
-        assert_eq!(
-            ring.back().map(|s| s.timestamp_ms),
-            Some(FULL_RESOLUTION as u64 + 4)
-        );
+        assert!((FULL_RESOLUTION..FULL_RESOLUTION + 60).contains(&ring.len()));
+        let held: Vec<u64> = ring.since(0).map(|s| s.timestamp_ms).collect();
+        assert_eq!(held.len(), ring.len());
+        assert_eq!(held.first(), Some(&60));
+        assert_eq!(held.last(), Some(&(FULL_RESOLUTION as u64 + 64)));
     }
 
     /// A collector that hands out pre-built samples one per call, then

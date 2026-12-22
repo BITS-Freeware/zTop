@@ -138,4 +138,35 @@ mod live {
             );
         }
     }
+
+    /// While nobody reads the process list the agent asks for it every
+    /// few seconds; in between, samples repeat the last one.
+    #[test]
+    fn the_process_list_is_repeated_while_nobody_reads_it() {
+        use std::time::Duration;
+        let ours = |sample: &ztop_core::model::Sample| {
+            sample
+                .processes
+                .iter()
+                .find(|process| process.pid == std::process::id())
+                .and_then(|process| process.total_time_ns)
+                .expect("this process is listed")
+        };
+        let spin = || {
+            let started = std::time::Instant::now();
+            while started.elapsed() < Duration::from_millis(50) {
+                std::hint::black_box(0);
+            }
+        };
+        let mut collector = MacOsCollector::default();
+        collector.want_processes_every(Duration::from_secs(3600));
+        let first = collector.sample().expect("a sample");
+        spin();
+        let second = collector.sample().expect("a sample");
+        assert_eq!(first.processes, second.processes);
+        assert_eq!(first.threads, second.threads);
+        collector.want_processes_every(Duration::ZERO);
+        let third = collector.sample().expect("a sample");
+        assert!(ours(&third) > ours(&second), "a fresh list is read");
+    }
 }

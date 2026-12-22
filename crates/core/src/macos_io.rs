@@ -21,6 +21,7 @@
 //!   stays a pure, testable function.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::model::{Disk, NetIf};
 
@@ -30,9 +31,13 @@ use crate::model::{Disk, NetIf};
 /// are skipped: the IO counters would be unavailable and the TUI's I/O
 /// line cannot rate them. Counters stay 0 when the IOKit registry offers
 /// nothing for the device.
-pub(crate) fn read_disks() -> Vec<Disk> {
-    let counters = io_disk_counters();
+///
+/// `drivers` remembers which IOKit driver counts each device's IO, so a
+/// sample reads those few entries and does not walk the registry.
+pub(crate) fn read_disks(drivers: &mut DiskDrivers) -> Vec<Disk> {
     let mut disks = dedupe_by_device(statfs_mounts());
+    let devices: Vec<&str> = disks.iter().map(|disk| disk.name.as_str()).collect();
+    let counters = drivers.counters(&devices);
     for disk in &mut disks {
         if let Some(&(read, write)) = counters.get(&disk.name) {
             disk.read_bytes = read;
@@ -252,17 +257,68 @@ impl Drop for Key {
     }
 }
 
-/// Lifetime `(read, write)` bytes per BSD device from the IOKit registry.
+/// How long a device keeps the driver it was found under. Mounting or
+/// ejecting a volume looks every device up again at once; this bounds how
+/// long a device swapped for another of the same name goes unnoticed.
+const DRIVERS_EVERY: Duration = Duration::from_secs(30);
+
+/// A registry entry this process holds a reference to; released on drop.
+#[derive(Debug)]
+struct Entry(u32);
+
+impl Drop for Entry {
+    fn drop(&mut self) {
+        unsafe { ffi::IOObjectRelease(self.0) };
+    }
+}
+
+/// The IOKit driver behind each mounted device.
 ///
 /// The counters live in the `Statistics` dictionary of an
 /// `IOBlockStorageDriver` entry, but the BSD name lives on `IOMedia`
-/// nodes, so the walk starts at the medias and climbs the IOService
-/// plane to the first ancestor carrying `Statistics`. Every media of a
-/// driver reports the same driver-level counters, so each name folds
-/// through `device_name` onto its container and identical entries
-/// overwrite each other.
-fn io_disk_counters() -> HashMap<String, (u64, u64)> {
+/// nodes, several parents below. Walking from every media to its driver
+/// costs hundreds of registry calls on a Mac with a few APFS containers,
+/// which was a good part of a sample; the answer changes only when a
+/// disk comes or goes, so it is kept.
+#[derive(Debug, Default)]
+pub(crate) struct DiskDrivers {
+    /// When the walk last ran, and for which devices.
+    looked_up: Option<(Instant, Vec<String>)>,
+    drivers: HashMap<String, Entry>,
+}
+
+impl DiskDrivers {
+    /// Lifetime `(read, write)` bytes of each of `devices` that has a
+    /// driver.
+    fn counters(&mut self, devices: &[&str]) -> HashMap<String, (u64, u64)> {
+        let now = Instant::now();
+        let current = self
+            .looked_up
+            .as_ref()
+            .is_some_and(|(at, known)| now.duration_since(*at) < DRIVERS_EVERY && known == devices);
+        if !current {
+            self.drivers = drivers_of(devices);
+            self.looked_up = Some((now, devices.iter().map(|d| d.to_string()).collect()));
+        }
+        let counters: HashMap<String, (u64, u64)> = self
+            .drivers
+            .iter()
+            .filter_map(|(device, driver)| Some((device.clone(), statistics(driver)?)))
+            .collect();
+        if counters.len() < self.drivers.len() {
+            // A driver went away: look again next time.
+            self.looked_up = None;
+        }
+        counters
+    }
+}
+
+/// Walks the `IOMedia` entries and climbs from each to the driver that
+/// counts its IO. Every media of a driver reports the same driver-level
+/// counters, so each name folds through `device_name` onto its device.
+fn drivers_of(devices: &[&str]) -> HashMap<String, Entry> {
     let mut out = HashMap::new();
+    let name_key = Key::new("BSD Name");
     unsafe {
         let matching = IOServiceMatching(c"IOMedia".as_ptr());
         if matching.is_null() {
@@ -272,72 +328,70 @@ fn io_disk_counters() -> HashMap<String, (u64, u64)> {
         if ffi::IOServiceGetMatchingServices(0, matching, &mut iterator) != 0 {
             return out;
         }
+        let iterator = Entry(iterator);
         loop {
-            let media = ffi::IOIteratorNext(iterator);
+            let media = ffi::IOIteratorNext(iterator.0);
             if media == 0 {
                 break;
             }
-            let name = ffi::IORegistryEntryCreateCFProperty(
-                media,
-                Key::new("BSD Name").0,
-                std::ptr::null(),
-                0,
-            );
-            if !name.is_null() {
-                if let Some(device) = string_of(name)
-                    && let Some((read, write)) = ancestor_statistics(media)
-                {
-                    out.insert(device_name(&device).unwrap_or(device), (read, write));
-                }
-                ffi::CFRelease(name);
+            let media = Entry(media);
+            let name =
+                ffi::IORegistryEntryCreateCFProperty(media.0, name_key.0, std::ptr::null(), 0);
+            if name.is_null() {
+                continue;
             }
-            ffi::IOObjectRelease(media);
+            let device = string_of(name).and_then(|name| device_name(&name));
+            ffi::CFRelease(name);
+            if let Some(device) = device
+                && devices.contains(&device.as_str())
+                && !out.contains_key(&device)
+                && let Some(driver) = driver_above(media)
+            {
+                out.insert(device, driver);
+            }
         }
-        ffi::IOObjectRelease(iterator);
     }
     out
 }
 
-/// Climbs at most eight parents to a `Statistics` dictionary and reads
-/// its `(Bytes (Read), Bytes (Write))`; none found means no counters.
-///
-/// The caller owns the starting media; every climbed node is released
-/// here before the function returns.
-fn ancestor_statistics(media: u32) -> Option<(u64, u64)> {
-    unsafe {
-        let stats_key = Key::new("Statistics");
-        let read_key = Key::new("Bytes (Read)");
-        let write_key = Key::new("Bytes (Write)");
-        let mut node = media;
-        let mut found = None;
-        for hop in 0..8 {
-            let mut parent: u32 = 0;
-            if ffi::IORegistryEntryGetParentEntry(
-                node,
+/// Climbs at most eight parents to the entry that carries `Statistics`.
+fn driver_above(media: Entry) -> Option<Entry> {
+    let mut node = media;
+    for _ in 0..8 {
+        let mut parent: u32 = 0;
+        let climbed = unsafe {
+            ffi::IORegistryEntryGetParentEntry(
+                node.0,
                 ffi::K_IO_SERVICE_PLANE.as_ptr().cast(),
                 &mut parent,
-            ) != 0
-            {
-                break;
-            }
-            if hop > 0 {
-                ffi::IOObjectRelease(node);
-            }
-            node = parent;
-            let stats =
-                ffi::IORegistryEntryCreateCFProperty(node, stats_key.0, std::ptr::null(), 0);
-            if !stats.is_null() {
-                let read = number_of(ffi::CFDictionaryGetValue(stats, read_key.0));
-                let write = number_of(ffi::CFDictionaryGetValue(stats, write_key.0));
-                ffi::CFRelease(stats);
-                found = Some((read, write));
-                break;
-            }
+            )
+        };
+        if climbed != 0 {
+            return None;
         }
-        if node != media {
-            ffi::IOObjectRelease(node);
+        node = Entry(parent);
+        if statistics(&node).is_some() {
+            return Some(node);
         }
-        found
+    }
+    None
+}
+
+/// The `(Bytes (Read), Bytes (Write))` of an entry's `Statistics`, or
+/// `None` when it has none.
+fn statistics(entry: &Entry) -> Option<(u64, u64)> {
+    let stats_key = Key::new("Statistics");
+    let read_key = Key::new("Bytes (Read)");
+    let write_key = Key::new("Bytes (Write)");
+    unsafe {
+        let stats = ffi::IORegistryEntryCreateCFProperty(entry.0, stats_key.0, std::ptr::null(), 0);
+        if stats.is_null() {
+            return None;
+        }
+        let read = number_of(ffi::CFDictionaryGetValue(stats, read_key.0));
+        let write = number_of(ffi::CFDictionaryGetValue(stats, write_key.0));
+        ffi::CFRelease(stats);
+        Some((read, write))
     }
 }
 
@@ -665,7 +719,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn live_disks_carry_mounts_within_universal_bounds() {
-        let disks = read_disks();
+        let mut drivers = DiskDrivers::default();
+        let disks = read_disks(&mut drivers);
         assert!(!disks.is_empty(), "a booted macOS host mounts volumes");
         assert!(
             disks.iter().any(|d| d.mount == "/"),
@@ -677,6 +732,19 @@ mod tests {
             assert!(disk.used_bytes <= disk.total_bytes);
             assert!((0.0..=100.0).contains(&disk.usage_pct));
         }
+        // The root disk has been read from since boot, and reading it
+        // again through the remembered driver never goes backwards.
+        let root = |disks: &[Disk]| {
+            disks
+                .iter()
+                .find(|d| d.mount == "/")
+                .map(|d| d.read_bytes)
+                .expect("the root mount")
+        };
+        let before = root(&disks);
+        assert!(before > 0, "the root disk counts its reads");
+        assert!(drivers.looked_up.is_some(), "the drivers are remembered");
+        assert!(root(&read_disks(&mut drivers)) >= before);
     }
 
     #[cfg(target_os = "macos")]

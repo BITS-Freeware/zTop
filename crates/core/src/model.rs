@@ -239,6 +239,50 @@ pub struct Sample {
     pub gpus: Vec<Gpu>,
 }
 
+impl Sample {
+    /// A copy without the process list, which is most of a sample's
+    /// size. Naming every field means a new one cannot be forgotten
+    /// here, and the list is never copied only to be dropped.
+    pub fn without_processes(&self) -> Self {
+        let Self {
+            timestamp_ms,
+            hostname,
+            system,
+            threads,
+            kernel_threads,
+            cpu,
+            memory,
+            load_avg,
+            uptime,
+            processes: _,
+            disks,
+            net,
+            sensors,
+            pressure,
+            apple_silicon,
+            gpus,
+        } = self;
+        Self {
+            timestamp_ms: *timestamp_ms,
+            hostname: hostname.clone(),
+            system: system.clone(),
+            threads: *threads,
+            kernel_threads: *kernel_threads,
+            cpu: cpu.clone(),
+            memory: memory.clone(),
+            load_avg: *load_avg,
+            uptime: *uptime,
+            processes: Vec::new(),
+            disks: disks.clone(),
+            net: net.clone(),
+            sensors: sensors.clone(),
+            pressure: *pressure,
+            apple_silicon: apple_silicon.clone(),
+            gpus: gpus.clone(),
+        }
+    }
+}
+
 /// One resource's pressure stall percentages: the share of wall time in
 /// which at least one task (`some`) or every non-idle task (`full`)
 /// stalled, averaged over 10 seconds, 1 minute and 5 minutes.
