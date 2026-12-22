@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
 ### Added
 
 - **zTop for Linux packages** (decision 0083): a `ztop-desktop` .deb for amd64 and arm64 (Ubuntu 24.04 and later, Debian 13 and later) and a Flatpak manifest, both checked in CI by installing the package and starting the app under a test display. The app has an icon of its own and AppStream metadata.
