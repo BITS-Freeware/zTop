@@ -155,10 +155,12 @@ fn processor_ticks() -> Option<Vec<CpuTicks>> {
         for cpu in 0..cpu_count as usize {
             let base = ptr.add(cpu * 4);
             out.push(CpuTicks {
-                user: (*base).max(0) as u64,
-                system: (*base.add(1)).max(0) as u64,
-                idle: (*base.add(2)).max(0) as u64,
-                nice: (*base.add(3)).max(0) as u64,
+                // The kernel's counters are `natural_t`, so the top bit
+                // is part of the count, not a sign.
+                user: u64::from((*base).cast_unsigned()),
+                system: u64::from((*base.add(1)).cast_unsigned()),
+                idle: u64::from((*base.add(2)).cast_unsigned()),
+                nice: u64::from((*base.add(3)).cast_unsigned()),
             });
         }
         // The buffer is allocated by the caller of `host_processor_info`
@@ -181,10 +183,11 @@ struct VmStats {
 fn vm_statistics() -> Option<VmStats> {
     // `host_statistics64` flavor for `vm_statistics64_data_t`.
     const HOST_VM_INFO64: u32 = 4;
-    const HOST_VM_INFO64_COUNT: u32 = 60;
     unsafe {
         let mut stats = VmStats64::zeroed();
         let mut count = HOST_VM_INFO64_COUNT;
+        // SAFETY: `count` is the size of `stats` in 32-bit words, and the
+        // kernel writes at most that many.
         if host_statistics64(
             mach_host_self(),
             HOST_VM_INFO64,
@@ -196,11 +199,11 @@ fn vm_statistics() -> Option<VmStats> {
         }
         let page = sysctl_u64("hw.pagesize").unwrap_or(4096);
         Some(VmStats {
-            free: stats.free_count as u64 * page,
-            active: stats.active_count as u64 * page,
-            inactive: stats.inactive_count as u64 * page,
-            wired: stats.wire_count as u64 * page,
-            compressed: stats.compressor_page_count as u64 * page,
+            free: u64::from(stats.free_count) * page,
+            active: u64::from(stats.active_count) * page,
+            inactive: u64::from(stats.inactive_count) * page,
+            wired: u64::from(stats.wire_count) * page,
+            compressed: u64::from(stats.compressor_page_count) * page,
         })
     }
 }
@@ -488,13 +491,19 @@ unsafe extern "C" {
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
 }
 
-/// The subset of `vm_statistics64` zTop records, in pages.
+/// `struct vm_statistics64` from `mach/vm_statistics.h`, field for field
+/// up to its second revision, in pages.
+///
+/// The kernel fills as many 32-bit words as the caller's count says it
+/// has room for. Newer systems append fields and copy more of them, so a
+/// count larger than this struct lets the kernel write past it; the count
+/// is therefore derived from the struct and never written by hand.
 #[repr(C)]
 struct VmStats64 {
-    free_count: i32,
-    active_count: i32,
-    inactive_count: i32,
-    wire_count: i32,
+    free_count: u32,
+    active_count: u32,
+    inactive_count: u32,
+    wire_count: u32,
     zero_fill_count: u64,
     reactivations: u64,
     pageins: u64,
@@ -503,20 +512,35 @@ struct VmStats64 {
     cow_faults: u64,
     lookups: u64,
     hits: u64,
-    purgeable_count: u64,
     purges: u64,
-    speculative_count: i32,
+    purgeable_count: u32,
+    speculative_count: u32,
     decompressions: u64,
     compressions: u64,
     swapins: u64,
     swapouts: u64,
-    compressor_page_count: i32,
-    throttled_count: i32,
-    file_backed_page_count: i32,
-    anonymous_page_count: i32,
-    internal_page_count: i32,
-    total_uncompressed_pages: i64,
+    compressor_page_count: u32,
+    throttled_count: u32,
+    external_page_count: u32,
+    internal_page_count: u32,
+    total_uncompressed_pages_in_compressor: u64,
+    swapped_count: u64,
 }
+
+/// How many 32-bit words [`VmStats64`] has room for: the count
+/// `host_statistics64` is given.
+const HOST_VM_INFO64_COUNT: u32 = (std::mem::size_of::<VmStats64>() / 4) as u32;
+
+// The offsets the SDK header gives. A field out of place reads another
+// counter's value without any error.
+const _: () = {
+    assert!(std::mem::size_of::<VmStats64>() == 160);
+    assert!(std::mem::offset_of!(VmStats64, purgeable_count) == 88);
+    assert!(std::mem::offset_of!(VmStats64, decompressions) == 96);
+    assert!(std::mem::offset_of!(VmStats64, compressor_page_count) == 128);
+    assert!(std::mem::offset_of!(VmStats64, external_page_count) == 136);
+    assert!(std::mem::offset_of!(VmStats64, swapped_count) == 152);
+};
 
 impl VmStats64 {
     fn zeroed() -> Self {
@@ -672,6 +696,62 @@ mod tests {
                 .take(4)
                 .all(|f| f.bytes().all(|b| b.is_ascii_digit()))),
             "some process carries taskinfo values: {text}"
+        );
+    }
+
+    /// Regression: the count given to `host_statistics64` was larger than
+    /// the struct behind it. macOS 27 fills every word it is offered, so
+    /// the first sample overflowed the stack and ended the process. The
+    /// words after the struct must come back untouched.
+    #[test]
+    fn vm_statistics_stay_inside_their_struct() {
+        const CANARY: u32 = 0xA5A5_A5A5;
+        #[repr(C)]
+        struct Guarded {
+            stats: VmStats64,
+            after: [u32; 64],
+        }
+        let mut guarded = Guarded {
+            stats: VmStats64::zeroed(),
+            after: [CANARY; 64],
+        };
+        let mut count = HOST_VM_INFO64_COUNT;
+        assert_eq!(count as usize * 4, std::mem::size_of::<VmStats64>());
+        let answer = unsafe {
+            host_statistics64(
+                mach_host_self(),
+                4,
+                &mut guarded as *mut Guarded as *mut i32,
+                &mut count,
+            )
+        };
+        assert_eq!(answer, 0);
+        assert!(count <= HOST_VM_INFO64_COUNT);
+        assert!(guarded.after.iter().all(|word| *word == CANARY));
+        assert!(guarded.stats.active_count > 0);
+    }
+
+    /// Regression: a field out of order in the struct made "compressed"
+    /// report the file-backed pages. `vm_stat` prints the kernel's own
+    /// name for each counter, so the two must agree, give or take what
+    /// changes between the two reads.
+    #[test]
+    fn compressed_memory_matches_vm_stat() {
+        let output = std::process::Command::new("vm_stat")
+            .output()
+            .expect("vm_stat runs");
+        let text = String::from_utf8_lossy(&output.stdout);
+        let pages: u64 = text
+            .lines()
+            .find_map(|line| line.strip_prefix("Pages occupied by compressor:"))
+            .and_then(|value| value.trim().trim_end_matches('.').parse().ok())
+            .unwrap_or_else(|| panic!("a compressor line: {text}"));
+        let expected = pages * sysctl_u64("hw.pagesize").expect("page size");
+        let ours = vm_statistics().expect("vm counters").compressed;
+        let slack = expected / 4 + 128 * 1024 * 1024;
+        assert!(
+            ours.abs_diff(expected) <= slack,
+            "compressed {ours}, vm_stat {expected}"
         );
     }
 

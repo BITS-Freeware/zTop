@@ -17,6 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ztop` and `ztop agent` crashed within seconds on macOS 27.** The memory counters were requested with a count larger than the struct that receives them, and macOS 27 fills all of it, past the end of the stack buffer. The count now comes from the struct's size.
+- Compressed memory on macOS was wrong: the struct had a field out of order, so zTop reported file-backed pages as compressed, and counted them in used memory. It now matches `vm_stat`.
+- A Mac's per-core tick counters read as zero once they passed 2,147,483,647 (about 248 days of idle time on one core).
 - `ztop connect` follows `--readonly` instead of always running read-only, so signals and renice reach the remote agent as decision 0042 intended (the agent still needs `--allow-control` and a control token, and control needs `--tls`). The signal menu lists the agent's own signal numbers, and refuses when it can't read them, so a signal never goes out under this machine's numbering.
 - The Homebrew CI check builds the formula from the checkout under test. Its URL substitution had stopped matching the formula, so it built the published tag instead; it now fails if the substitution finds nothing.
 
