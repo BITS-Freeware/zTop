@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-22
+
 ### Added
 
 - **zTop for Linux packages** (decision 0083): a `ztop-desktop` .deb for amd64 and arm64 (Ubuntu 24.04 and later, Debian 13 and later) and a Flatpak manifest, both checked in CI by installing the package and starting the app under a test display. The app has an icon of its own and AppStream metadata.
@@ -17,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The agent's memory no longer grows past its budget over its first hour. The history is packed (decision 0085): an hour of an 18-core Mac takes about 3 MB, where it took over 40 MB. `/v1/history` readings are rounded to a hundredth or a thousandth, its samples no longer carry `power_history`, and its answers are sent as they are built.
+- The agent on macOS uses less CPU: it reads the process list every five seconds while nobody is looking at it, as on Linux, and no longer walks the disk registry or asks for SMC key sizes every second.
+- **`ztop` and `ztop agent` crashed within seconds on macOS 27.** The memory counters were requested with a count larger than the struct that receives them, and macOS 27 fills all of it, past the end of the stack buffer. The count now comes from the struct's size.
+- Compressed memory on macOS was wrong: the struct had a field out of order, so zTop reported file-backed pages as compressed, and counted them in used memory. It now matches `vm_stat`.
+- A Mac's per-core tick counters read as zero once they passed 2,147,483,647 (about 248 days of idle time on one core).
 - `ztop connect` follows `--readonly` instead of always running read-only, so signals and renice reach the remote agent as decision 0042 intended (the agent still needs `--allow-control` and a control token, and control needs `--tls`). The signal menu lists the agent's own signal numbers, and refuses when it can't read them, so a signal never goes out under this machine's numbering.
 - The Homebrew CI check builds the formula from the checkout under test. Its URL substitution had stopped matching the formula, so it built the published tag instead; it now fails if the substitution finds nothing.
 

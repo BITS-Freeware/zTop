@@ -8,13 +8,13 @@
 //! (decision 0010).
 
 use std::collections::HashMap;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::collector::{CollectError, Collector};
 use crate::macos::{core_times, parse_hostinfo, parse_processes, sample_from_parts};
 use crate::macos_io;
 use crate::macos_power::MacOsPower;
-use crate::model::{CpuRates, CpuTimes, Sample};
+use crate::model::{CpuRates, CpuTimes, Metric, Process, Sample};
 
 /// Reads the live macOS host through Mach, libproc and sysctl.
 ///
@@ -26,8 +26,26 @@ use crate::model::{CpuRates, CpuTimes, Sample};
 #[derive(Debug, Default)]
 pub struct MacOsCollector {
     prev: Option<Prev>,
+    /// The last process scan, for rates and for repeating the list
+    /// between scans.
+    scan: Option<Scan>,
+    /// How old the last scan may be before a sample scans again.
+    process_every: Duration,
     hostname: Option<String>,
+    drivers: macos_io::DiskDrivers,
     power: MacOsPower,
+}
+
+/// One process scan: when it ran, what the next scan's rates start from,
+/// and the rows, when they may be repeated.
+#[derive(Debug)]
+struct Scan {
+    at: Instant,
+    /// Cumulative (user, system) CPU nanoseconds per pid.
+    pids: HashMap<u32, (u64, u64)>,
+    /// The rows and the host's thread count, kept only while the list
+    /// is asked for less often than every sample.
+    kept: Option<(Vec<Process>, Metric)>,
 }
 
 /// State from the previous sample needed for rates.
@@ -35,8 +53,6 @@ pub struct MacOsCollector {
 struct Prev {
     at: Instant,
     cores: Vec<CpuTimes>,
-    /// Cumulative (user, system) CPU nanoseconds per pid.
-    pids: HashMap<u32, (u64, u64)>,
     /// Cumulative (read, write) bytes per disk device.
     disks: HashMap<String, (u64, u64)>,
     /// Cumulative (received, sent) bytes per interface.
@@ -44,6 +60,10 @@ struct Prev {
 }
 
 impl Collector for MacOsCollector {
+    fn want_processes_every(&mut self, interval: Duration) {
+        self.process_every = interval;
+    }
+
     fn sample(&mut self) -> Result<Sample, CollectError> {
         let now = Instant::now();
         let timestamp_ms = SystemTime::now()
@@ -63,7 +83,14 @@ impl Collector for MacOsCollector {
             what: "Mach host statistics",
         })?;
         let host = parse_hostinfo(&host_text);
-        let procs = parse_processes(&crate::capture_macos::processes_text());
+        // While nobody reads the process list it is repeated for a few
+        // seconds: reading every process is most of a sample's cost.
+        let repeated = self.repeatable_scan(now);
+        let procs = if repeated.is_some() {
+            Vec::new()
+        } else {
+            parse_processes(&crate::capture_macos::processes_text())
+        };
         let memsize =
             crate::capture_macos::sysctl_u64("hw.memsize").ok_or(CollectError::Unavailable {
                 origin: "sysctl-hw_memsize",
@@ -84,8 +111,12 @@ impl Collector for MacOsCollector {
         };
 
         // Per-process CPU rates: the delta of cumulative nanoseconds over
-        // the interval, as a share of wall time.
-        let interval_ns = interval_secs.map(|secs| (secs * 1e9) as u64).unwrap_or(0);
+        // the time since the last scan, as a share of wall time.
+        let interval_ns = self
+            .scan
+            .as_ref()
+            .map(|scan| now.duration_since(scan.at).as_nanos() as u64)
+            .unwrap_or(0);
         let mut cpu_by_pid: HashMap<u32, f64> = HashMap::new();
         let mut current_pids: HashMap<u32, (u64, u64)> = HashMap::new();
         for proc in &procs {
@@ -93,7 +124,7 @@ impl Collector for MacOsCollector {
                 continue;
             };
             current_pids.insert(proc.pid, (usage.utime_ns, usage.stime_ns));
-            let delta_ns = match self.prev.as_ref().and_then(|prev| prev.pids.get(&proc.pid)) {
+            let delta_ns = match self.scan.as_ref().and_then(|scan| scan.pids.get(&proc.pid)) {
                 Some(&(old_user, old_system)) if interval_ns > 0 => {
                     (usage.utime_ns.saturating_sub(old_user)
                         + usage.stime_ns.saturating_sub(old_system)) as f64
@@ -138,14 +169,25 @@ impl Collector for MacOsCollector {
         self.power
             .sample(&mut sample.sensors, &mut silicon, timestamp_ms);
         sample.apple_silicon = silicon;
-        for process in &mut sample.processes {
-            if let Some(cpu) = cpu_by_pid.get(&process.pid) {
-                process.cpu_percent = *cpu;
+        if let Some((rows, threads)) = repeated {
+            sample.processes = rows;
+            sample.threads = threads;
+        } else {
+            for process in &mut sample.processes {
+                if let Some(cpu) = cpu_by_pid.get(&process.pid) {
+                    process.cpu_percent = *cpu;
+                }
             }
+            self.scan = Some(Scan {
+                at: now,
+                pids: current_pids,
+                kept: (!self.process_every.is_zero())
+                    .then(|| (sample.processes.clone(), sample.threads)),
+            });
         }
         // Disk and network: the same counters between two live samples
         // become rates; the first sample reports no rate, like Linux.
-        let mut disks = macos_io::read_disks();
+        let mut disks = macos_io::read_disks(&mut self.drivers);
         let mut net = macos_io::read_net();
         let current_disks: HashMap<String, (u64, u64)> = disks
             .iter()
@@ -176,7 +218,6 @@ impl Collector for MacOsCollector {
         self.prev = Some(Prev {
             at: now,
             cores,
-            pids: current_pids,
             disks: current_disks,
             net: current_net,
         });
@@ -185,6 +226,16 @@ impl Collector for MacOsCollector {
 }
 
 impl MacOsCollector {
+    /// The last scan's rows, when they are younger than the interval
+    /// asked for.
+    fn repeatable_scan(&self, now: Instant) -> Option<(Vec<Process>, Metric)> {
+        let scan = self.scan.as_ref()?;
+        if now.duration_since(scan.at) >= self.process_every {
+            return None;
+        }
+        scan.kept.clone()
+    }
+
     /// The hostname, read once from `kern.hostname` and cached.
     fn hostname(&mut self) -> String {
         if let Some(name) = &self.hostname {

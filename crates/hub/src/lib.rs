@@ -662,7 +662,7 @@ async fn snapshot(State(state): State<Arc<HubState>>, query: Query<HostQuery>) -
     match latest {
         Ok(Some(sample)) => Json(Envelope {
             protocol: ztop_core::client::PROTOCOL_VERSION,
-            body: json!({ "sample": ztop_agent::for_client(sample, threads) }),
+            body: json!({ "sample": *ztop_agent::for_client(sample, threads) }),
         })
         .into_response(),
         Ok(None) => (
