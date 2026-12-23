@@ -224,17 +224,51 @@ impl Store {
 
     /// The stored payloads for `host` from the last `seconds` seconds,
     /// oldest first, as the JSON text the hub wrote: a history answer
-    /// splices them in without parsing every sample (audit F-17).
-    pub async fn since_raw(&self, host: &str, seconds: u64) -> Result<Vec<String>, sqlx::Error> {
+    /// splices them in without parsing every sample (audit F-17). With
+    /// `points`, or when all of them would be too large for a client to
+    /// read, only the last sample of each even stretch of time is read
+    /// (decision 0088).
+    pub async fn since_raw(
+        &self,
+        host: &str,
+        seconds: u64,
+        points: Option<usize>,
+    ) -> Result<Vec<String>, sqlx::Error> {
         let from = now_ms().saturating_sub(seconds.saturating_mul(1000)) as i64;
-        let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT payload FROM samples WHERE host = ? AND received_ms >= ? \
-             ORDER BY received_ms ASC, id ASC",
+        let (count, largest): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(MAX(LENGTH(CAST(payload AS BLOB))), 0) \
+             FROM samples WHERE host = ? AND received_ms >= ?",
         )
         .bind(host)
         .bind(from)
-        .fetch_all(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
+        let spacing = ztop_agent::spacing_ms(seconds, count as usize, points, largest as usize + 1);
+        let rows: Vec<(String,)> = match spacing {
+            None => {
+                sqlx::query_as(
+                    "SELECT payload FROM samples WHERE host = ? AND received_ms >= ? \
+                     ORDER BY received_ms ASC, id ASC",
+                )
+                .bind(host)
+                .bind(from)
+                .fetch_all(&self.pool)
+                .await?
+            }
+            Some(spacing) => {
+                sqlx::query_as(
+                    "SELECT payload FROM samples WHERE id IN ( \
+                         SELECT MAX(id) FROM samples WHERE host = ? AND received_ms >= ? \
+                         GROUP BY received_ms / ?) \
+                     ORDER BY received_ms ASC, id ASC",
+                )
+                .bind(host)
+                .bind(from)
+                .bind(spacing as i64)
+                .fetch_all(&self.pool)
+                .await?
+            }
+        };
         Ok(rows.into_iter().map(|row| row.0).collect())
     }
 
@@ -498,6 +532,8 @@ struct Envelope<T> {
 struct HostQuery {
     host: Option<String>,
     seconds: Option<u64>,
+    /// The most history samples the client has a use for.
+    points: Option<usize>,
     /// `1` asks for thread rows, which are left out otherwise, as the
     /// agent does (decision 0079).
     threads: Option<String>,
@@ -523,12 +559,17 @@ pub fn router(state: Arc<HubState>) -> Router {
 /// The auth gate: when the hub is enforced (`enforce_auth`), every
 /// `/v1` route except `/healthz` and `/v1/pair` needs a bearer token
 /// the hub's auth knows. Plain loopback serving runs unauthenticated,
-/// exactly as the agent does.
+/// exactly as the agent does, and a web page's request goes no further.
 async fn enforce_auth(
     State(state): State<Arc<HubState>>,
     request: axum::http::Request<axum::body::Body>,
     next: axum::middleware::Next,
 ) -> Response {
+    if let Some(refusal) =
+        ztop_agent::serving::refuse_web_page(request.headers(), state.enforce_auth)
+    {
+        return refusal;
+    }
     if !state.enforce_auth {
         return next.run(request).await;
     }
@@ -678,8 +719,8 @@ async fn snapshot(State(state): State<Arc<HubState>>, query: Query<HostQuery>) -
     }
 }
 
-/// `GET /v1/history?host=name&seconds=N`: the hub's stored samples
-/// for that host, oldest first.
+/// `GET /v1/history?host=name&seconds=N&points=M`: the hub's stored
+/// samples for that host, oldest first, thinned as the agent does it.
 async fn history(State(state): State<Arc<HubState>>, query: Query<HostQuery>) -> Response {
     let Some(host) = query.host.as_deref() else {
         return (
@@ -707,7 +748,7 @@ async fn history(State(state): State<Arc<HubState>>, query: Query<HostQuery>) ->
         )
             .into_response();
     };
-    let payloads = match state.store.since_raw(host, seconds).await {
+    let payloads = match state.store.since_raw(host, seconds, query.points).await {
         Ok(payloads) => payloads,
         Err(error) => {
             return (
@@ -862,44 +903,29 @@ pub async fn serve(
     let watching = config.agents.len();
     let state = HubState::new(config, store, auth, tls);
     spawn_pollers(state.clone());
-    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
-    println!("ztop-hub: watching {watching} agent(s) on {bind}:{port}");
-    if tls {
-        let dir = ztop_core::paths::state_dir().ok_or_else(|| {
-            std::io::Error::other("no home directory: TLS material cannot persist")
-        })?;
-        let material = ztop_agent::tls::load_or_create(&dir.join("hub"))?;
-        println!("TLS fingerprint: {}", material.fingerprint);
-        if pair_on_request {
-            open_pair_socket(&state, Some(material.fingerprint.clone()), allow_manage);
-        }
-        return ztop_agent::serving::serve(listener, Some(material.config), router(state)).await;
+    // Hub tokens only read: the hub has no control to grant.
+    let issue = pair_on_request.then(|| {
+        let held = state.clone();
+        ztop_agent::pair_socket::issuer(
+            move |rights| ztop_agent::pair_socket::start_on(&held.auth, rights),
+            false,
+            allow_manage,
+        )
+    });
+    let (listener, config) = ztop_agent::startup::Startup {
+        server: "ztop-hub",
+        pair_command: "ztop pair --hub",
+        bind,
+        port,
+        dir: ztop_core::paths::state_dir().map(|dir| dir.join("hub")),
+        tls,
+        banner: Some(format!(
+            "ztop-hub: watching {watching} agent(s) on {bind}:{port}"
+        )),
+        issue,
     }
-    if pair_on_request {
-        open_pair_socket(&state, None, allow_manage);
-    }
-    ztop_agent::serving::serve(listener, None, router(state)).await
-}
-
-/// Answer `ztop pair --hub` on the hub's state directory socket. Hub
-/// tokens only read: the hub has no control to grant.
-fn open_pair_socket(state: &Arc<HubState>, fingerprint: Option<String>, allow_manage: bool) {
-    let Some(dir) = ztop_core::paths::state_dir().map(|dir| dir.join("hub")) else {
-        return;
-    };
-    let held = state.clone();
-    let issue = ztop_agent::pair_socket::issuer(
-        move |rights| ztop_agent::pair_socket::start_on(&held.auth, rights),
-        false,
-        allow_manage,
-    );
-    match ztop_agent::pair_socket::listen(&dir, issue, fingerprint) {
-        Ok(true) => {}
-        Ok(false) => eprintln!(
-            "ztop-hub: another hub answers `ztop pair --hub` for this user; this one does not"
-        ),
-        Err(error) => eprintln!("ztop-hub: `ztop pair --hub` is unavailable: {error}"),
-    }
+    .open()?;
+    ztop_agent::serving::serve(listener, config, router(state)).await
 }
 
 /// Start one poller per agent plus the retention prune. Each poller
@@ -1291,6 +1317,29 @@ mod tests {
         assert_eq!(value["sample"]["load_avg"][0], 42.0);
     }
 
+    /// Regression: as for the agent, a page whose name points at
+    /// 127.0.0.1 could read a hub on plain loopback (decision 0087).
+    #[tokio::test]
+    async fn a_web_page_cannot_read_a_loopback_hub() {
+        let state = hub_with(two_agents(), false).await;
+        for (header, value, expected) in [
+            ("host", "127.0.0.1:7101", StatusCode::OK),
+            ("host", "example.com:7101", StatusCode::MISDIRECTED_REQUEST),
+            ("origin", "https://example.com", StatusCode::FORBIDDEN),
+        ] {
+            let request = Request::builder()
+                .uri("/v1/hosts")
+                .header(header, value)
+                .body(Body::empty())
+                .expect("request");
+            let response = router(state.clone())
+                .oneshot(request)
+                .await
+                .expect("response");
+            assert_eq!(response.status(), expected, "{header}: {value}");
+        }
+    }
+
     #[tokio::test]
     async fn snapshot_says_no_sample_yet_before_the_first_poll() {
         let state = hub_with(two_agents(), false).await;
@@ -1328,6 +1377,49 @@ mod tests {
         assert_eq!(value["samples"][0]["hostname"], "host-a");
         let after = get(router(state), "/v1/history?host=host-a").await;
         assert_eq!(after.status(), StatusCode::OK);
+    }
+
+    /// Regression: an hour of large samples was read into memory whole
+    /// and sent in one answer that no client accepts (decision 0088).
+    #[tokio::test]
+    async fn a_history_answer_is_thinned_to_what_a_client_reads() {
+        let state = hub_with(two_agents(), false).await;
+        let now = now_ms();
+        let filler = "x".repeat(400 * 1024);
+        for index in 0..100u64 {
+            let payload = format!(r#"{{"at":{index},"filler":"{filler}"}}"#);
+            state
+                .store
+                .insert("host-a", 0, now - 200_000 + index * 2_000, &payload)
+                .await
+                .expect("insert");
+        }
+        let answer = |query: &'static str| {
+            let router = router(state.clone());
+            async move {
+                let body = text(get(router, query).await).await;
+                let value: serde_json::Value = serde_json::from_str(&body).expect("json");
+                let at: Vec<u64> = value["samples"]
+                    .as_array()
+                    .expect("samples")
+                    .iter()
+                    .map(|sample| sample["at"].as_u64().expect("at"))
+                    .collect();
+                (body.len(), at)
+            }
+        };
+        let (bytes, at) = answer("/v1/history?host=host-a&seconds=300").await;
+        assert!(
+            bytes <= ztop_core::client::MAX_HISTORY_BYTES,
+            "{bytes} bytes"
+        );
+        assert!(at.len() > 30, "{at:?}");
+        assert!(at.is_sorted());
+        assert_eq!(at.last(), Some(&99), "the newest sample is always sent");
+
+        let (_, at) = answer("/v1/history?host=host-a&seconds=300&points=10").await;
+        assert!((6..=10).contains(&at.len()), "{at:?}");
+        assert_eq!(at.last(), Some(&99));
     }
 
     /// Stored payloads are spliced into the answer as they are; a row
@@ -1711,5 +1803,76 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
         let response = get(dead_router, "/v1/snapshot?host=host-b").await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
+    fn only_loopback_goes_without_tls() {
+        for (bind, tls, allowed) in [
+            ("127.0.0.1", false, true),
+            ("::1", false, true),
+            ("0.0.0.0", false, false),
+            ("::", false, false),
+            ("0.0.0.0", true, true),
+        ] {
+            let verdict = bind_rules(bind.parse().expect("an address"), tls);
+            assert_eq!(verdict.is_ok(), allowed, "{bind} with tls {tls}");
+        }
+    }
+
+    /// Requests that cannot be answered say what to ask for instead.
+    #[tokio::test]
+    async fn unanswerable_requests_say_why() {
+        let state = hub_with(two_agents(), false).await;
+        for (path, status, hint) in [
+            ("/v1/history", StatusCode::BAD_REQUEST, "?host=name"),
+            (
+                "/v1/history?host=nobody",
+                StatusCode::NOT_FOUND,
+                "/v1/hosts",
+            ),
+            (
+                "/v1/snapshot?host=nobody",
+                StatusCode::NOT_FOUND,
+                "/v1/hosts",
+            ),
+        ] {
+            let response = get(router(state.clone()), path).await;
+            assert_eq!(response.status(), status, "{path}");
+            let answer = text(response).await;
+            assert!(answer.contains(hint), "{path}: {answer}");
+        }
+        let empty = hub_with(HubConfig { agents: Vec::new() }, false).await;
+        let response = get(router(empty), "/v1/snapshot").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(text(response).await.contains("agents.json"));
+    }
+
+    /// A store that stops working is a 500 for readers and a counted
+    /// failure for the pollers, and the count clears when it works again.
+    #[tokio::test]
+    async fn a_broken_store_is_reported_and_recovers() {
+        let state = hub_with(two_agents(), false).await;
+        let agent = state.config.agents[0].clone();
+        sqlx::query("ALTER TABLE samples RENAME TO aside")
+            .execute(&state.store.pool)
+            .await
+            .expect("rename");
+        let sample = a_sample("host-a", now_ms(), 1.0);
+        state.record(&agent, Ok(sample.clone())).await;
+        assert_eq!(state.failed_inserts(), 1);
+        let response = get(router(state.clone()), "/v1/history?host=host-a").await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // The newest sample does not come from the store.
+        let response = get(router(state.clone()), "/v1/snapshot?host=host-a").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = get(router(state.clone()), "/v1/snapshot?host=host-b").await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        sqlx::query("ALTER TABLE aside RENAME TO samples")
+            .execute(&state.store.pool)
+            .await
+            .expect("rename");
+        state.record(&agent, Ok(sample)).await;
+        assert_eq!(state.failed_inserts(), 0);
     }
 }

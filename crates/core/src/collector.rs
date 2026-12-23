@@ -275,4 +275,61 @@ mod tests {
         let second = background.sample().expect_err("the fake fails").to_string();
         assert!(second.ends_with("sample-2"), "{second}");
     }
+
+    /// A collector that records what it was asked for, and whose thread
+    /// ends when it is asked for a sample.
+    struct Recorder(std::sync::mpsc::Sender<String>);
+
+    impl Collector for Recorder {
+        fn sample(&mut self) -> Result<Sample, CollectError> {
+            panic!("the test ends the sampling thread here");
+        }
+
+        fn execute_plan(&mut self, plan: &Plan) -> Vec<(u32, Result<(), String>)> {
+            plan.pids.iter().map(|pid| (*pid, Ok(()))).collect()
+        }
+
+        fn want_threads(&mut self, wanted: bool) {
+            self.0.send(format!("threads {wanted}")).expect("the test");
+        }
+
+        fn want_processes_every(&mut self, interval: Duration) {
+            self.0
+                .send(format!("every {interval:?}"))
+                .expect("the test");
+        }
+    }
+
+    /// Everything but sampling reaches the collector as well, and a
+    /// sampling thread that has ended is an error, not a wait forever.
+    #[test]
+    fn the_background_passes_requests_on_and_reports_its_end() {
+        let (sender, asked) = std::sync::mpsc::channel();
+        let mut background = Background::new(Recorder(sender)).expect("worker");
+        assert!(background.is_local());
+        let plan = Plan {
+            pids: vec![7, 8],
+            action: control::Control::Signal(0),
+        };
+        background.want_threads(true);
+        background.want_processes_every(Duration::from_secs(5));
+        assert_eq!(background.execute_plan(&plan), [(7, Ok(())), (8, Ok(()))]);
+        assert_eq!(
+            asked.iter().take(2).collect::<Vec<_>>(),
+            ["threads true", "every 5s"]
+        );
+
+        assert!(background.ready_sample().is_none(), "none was started");
+        let ended = "the sampling thread ended";
+        let error = background.sample().expect_err("it panicked").to_string();
+        assert!(error.contains(ended), "{error}");
+        for (_, result) in background.execute_plan(&plan) {
+            assert_eq!(result, Err(ended.to_string()));
+        }
+        let error = background
+            .begin_sample()
+            .expect("at once")
+            .expect_err("gone");
+        assert!(error.to_string().contains(ended), "{error}");
+    }
 }

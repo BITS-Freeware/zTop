@@ -22,7 +22,7 @@ use std::task::{Context, Poll};
 
 use hyper::body::Bytes;
 use tokio::sync::OwnedSemaphorePermit;
-use ztop_core::client::PROTOCOL_VERSION;
+use ztop_core::client::{MAX_HISTORY_BYTES, PROTOCOL_VERSION};
 use ztop_core::model::{CpuTimes, Metric, PsiAvg, Sample, Unit};
 
 /// How many samples share one block. The first sample of a block is
@@ -33,6 +33,30 @@ const BLOCK_SAMPLES: usize = 60;
 /// The size a frame of a history answer grows to before it is handed to
 /// the connection.
 const FRAME_BYTES: usize = 64 * 1024;
+
+/// How far apart the samples of a history answer are, in milliseconds,
+/// or `None` when all `count` samples of the window can be sent. A client
+/// may ask for at most `points` samples, and the answer has to stay
+/// within [`MAX_HISTORY_BYTES`] when a sample takes `sample_bytes`. The
+/// agent and the hub both send the last sample of each such stretch of
+/// time, counted from the epoch and not from the window's start, so two
+/// requests a moment apart get the same samples for the time they share.
+pub fn spacing_ms(
+    seconds: u64,
+    count: usize,
+    points: Option<usize>,
+    sample_bytes: usize,
+) -> Option<u64> {
+    let that_fit = MAX_HISTORY_BYTES / sample_bytes.max(1);
+    // A window touches one stretch more than fits in it, so the least
+    // that can be kept to is two samples.
+    let limit = points.unwrap_or(usize::MAX).min(that_fit).max(2);
+    (count > limit).then(|| {
+        (seconds.saturating_mul(1000))
+            .div_ceil(limit as u64 - 1)
+            .max(1)
+    })
+}
 
 /// One number of a sample.
 enum Slot<'a> {
@@ -110,6 +134,7 @@ fn visit(sample: &mut Sample, each: &mut impl FnMut(Slot<'_>)) {
         }
     }
 
+    // First, where [`Reader::upcoming_ms`] looks for it.
     each(Slot::Whole(&mut sample.timestamp_ms));
     metric(&mut sample.threads, each);
     metric(&mut sample.kernel_threads, each);
@@ -323,14 +348,28 @@ impl Reader {
             block,
         }
     }
-}
 
-impl Iterator for Reader {
-    type Item = Sample;
+    /// When the next sample was taken, without moving to it. The
+    /// timestamp is the first number, and the first difference is either
+    /// its own or a zero that begins a run of unchanged numbers.
+    fn upcoming_ms(&self) -> Option<u64> {
+        let newest = *self.numbers.first()?;
+        let difference = read_number(&self.block.data, &mut { self.at });
+        (self.left > 0).then(|| newest.wrapping_add(difference).cast_unsigned())
+    }
 
-    fn next(&mut self) -> Option<Sample> {
-        self.left = self.left.checked_sub(1)?;
+    /// Move to the next sample; false when the block is read.
+    fn step(&mut self) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        self.left -= 1;
         read_differences(&self.block.data, &mut self.at, &mut self.numbers);
+        true
+    }
+
+    /// The sample [`Self::step`] moved to.
+    fn sample(&self) -> Sample {
         let mut sample = Sample::clone(&self.block.template);
         let mut numbers = self.numbers.iter();
         visit(&mut sample, &mut |slot| {
@@ -338,7 +377,7 @@ impl Iterator for Reader {
                 slot.put(*number);
             }
         });
-        Some(sample)
+        sample
     }
 }
 
@@ -437,6 +476,7 @@ impl History {
                 .collect(),
             reader: None,
             from_ms,
+            spacing_ms: None,
         }
     }
 
@@ -471,6 +511,37 @@ pub(crate) struct Window {
     blocks: VecDeque<Arc<Block>>,
     reader: Option<Reader>,
     from_ms: u64,
+    /// Give only the last sample of each stretch this long.
+    spacing_ms: Option<u64>,
+}
+
+impl Window {
+    /// Leave out samples until the answer for `seconds` has at most
+    /// `points` of them and fits its size; see [`spacing_ms`].
+    pub(crate) fn thinned(mut self, seconds: u64, points: Option<usize>) -> Self {
+        let count = self.blocks.iter().map(|block| block.count).sum();
+        self.spacing_ms = spacing_ms(seconds, count, points, self.sample_bytes());
+        self
+    }
+
+    /// The size of the newest sample as JSON and a quarter more, for the
+    /// digits another sample may have.
+    fn sample_bytes(&self) -> usize {
+        let Some(block) = self.blocks.back() else {
+            return 0;
+        };
+        let mut reader = Reader::new(block.clone());
+        while reader.step() {}
+        serde_json::to_vec(&reader.sample()).map_or(0, |json| json.len() / 4 * 5)
+    }
+
+    /// When the sample after the current one was taken.
+    fn upcoming_ms(&self) -> Option<u64> {
+        self.reader
+            .as_ref()
+            .and_then(Reader::upcoming_ms)
+            .or_else(|| Reader::new(self.blocks.front()?.clone()).upcoming_ms())
+    }
 }
 
 impl Iterator for Window {
@@ -478,20 +549,31 @@ impl Iterator for Window {
 
     fn next(&mut self) -> Option<Sample> {
         loop {
-            if let Some(sample) = self.reader.as_mut().and_then(Iterator::next) {
-                if sample.timestamp_ms >= self.from_ms {
-                    return Some(sample);
-                }
+            let Some(reader) = self.reader.as_mut().filter(|reader| reader.left > 0) else {
+                self.reader = Some(Reader::new(self.blocks.pop_front()?));
+                continue;
+            };
+            let taken_ms = reader.upcoming_ms()?;
+            reader.step();
+            if taken_ms < self.from_ms {
                 continue;
             }
-            self.reader = Some(Reader::new(self.blocks.pop_front()?));
+            // Rebuilding a sample is most of the work, so one that is
+            // left out is only stepped over.
+            if let Some(spacing) = self.spacing_ms
+                && let Some(upcoming_ms) = self.upcoming_ms()
+                && upcoming_ms / spacing == taken_ms / spacing
+            {
+                continue;
+            }
+            return self.reader.as_ref().map(Reader::sample);
         }
     }
 }
 
 /// The JSON answer to one history request, written as the client takes
-/// it: an hour of a large host is tens of megabytes of JSON, and none of
-/// it needs to exist before the connection has room for it.
+/// it: an hour of a large host can be tens of megabytes of JSON, none of
+/// which needs to exist before the connection has room for it.
 ///
 /// It keeps `permit` until its last frame is taken, so the limit on
 /// history answers also covers the ones a slow client has not finished
@@ -836,6 +918,75 @@ mod tests {
         assert_eq!(window.len(), 70);
         assert_eq!(window[0], from);
         assert!(window.is_sorted());
+    }
+
+    /// Regression: an hour of a host with many cores was larger than any
+    /// client reads, so its charts stayed empty (decision 0088).
+    #[tokio::test]
+    async fn an_answer_fits_what_a_client_reads() {
+        let mut noise = Noise(13);
+        let mut history = History::new(3600);
+        let mut sample = a_busy_mac(0, 40, &mut noise);
+        sample.cpu.cores = sample.cpu.cores.repeat(28);
+        sample.cpu.state_percent = sample.cpu.state_percent.repeat(28);
+        sample.cpu.busy_percent = sample.cpu.busy_percent.repeat(28);
+        for at in 0..900 {
+            sample.timestamp_ms = 1_800_000_000_000 + at * 1003;
+            history.push(&sample);
+        }
+        let whole = serde_json::to_vec(&history.since(0).next()).expect("json");
+        assert!(whole.len() * 900 > ztop_core::client::MAX_RESPONSE_BYTES);
+
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = permits.try_acquire_owned().expect("free");
+        let window = history.since(0).thinned(903, None);
+        let body = axum::body::Body::new(Answer::new(903, window, permit));
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.expect("read");
+        assert!(bytes.len() <= MAX_HISTORY_BYTES, "{}", bytes.len());
+        assert!(bytes.len() > MAX_HISTORY_BYTES / 2, "{}", bytes.len());
+    }
+
+    /// A thinned window is even, ends with the newest sample, and keeps
+    /// the same samples when it is asked for again a little later.
+    #[test]
+    fn a_thinned_window_is_even_and_stays_put() {
+        let mut history = History::new(3600);
+        let mut noise = Noise(17);
+        let start = 1_800_000_000_000;
+        for at in 0..600 {
+            history.push(&a_busy_mac(at, 2, &mut noise));
+        }
+        let times = |history: &History, from| -> Vec<u64> {
+            let window = history.since(from).thinned(600, Some(100));
+            window.map(|sample| sample.timestamp_ms).collect()
+        };
+        let first = times(&history, start);
+        assert!((90..=100).contains(&first.len()), "{}", first.len());
+        assert_eq!(first.last(), Some(&(start + 599 * 1003)));
+        for pair in first[..first.len() - 1].windows(2) {
+            assert!((5_000..=8_100).contains(&(pair[1] - pair[0])), "{pair:?}");
+        }
+        for at in 600..603 {
+            history.push(&a_busy_mac(at, 2, &mut noise));
+        }
+        let later = times(&history, start + 3 * 1003);
+        let shared = &first[1..first.len() - 1];
+        assert!(shared.iter().all(|time| later.contains(time)));
+
+        // The samples that are kept are the ones that were taken.
+        let all: Vec<Sample> = history.since(0).collect();
+        for sample in history.since(0).thinned(603, Some(100)) {
+            assert!(all.contains(&sample));
+        }
+        // Nothing is left out of a window that is already small enough.
+        assert_eq!(history.since(0).thinned(603, Some(603)).count(), 603);
+        assert_eq!(history.since(0).thinned(603, None).count(), 603);
+        assert_eq!(History::new(9).since(0).thinned(60, Some(1)).count(), 0);
+        // The fewest samples a window is thinned to.
+        for points in [0, 1, 2] {
+            let kept = history.since(0).thinned(603, Some(points)).count();
+            assert!((1..=2).contains(&kept), "{kept}");
+        }
     }
 
     /// The streamed answer is one JSON document, in order, with and

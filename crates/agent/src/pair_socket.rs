@@ -48,47 +48,65 @@ pub fn socket_path(dir: &Path) -> PathBuf {
     dir.join(SOCKET_NAME)
 }
 
-/// Listen on `dir/pair.sock` and answer requests with `issue`, in the
-/// background, for as long as the runtime runs. A socket another live
-/// server already answers on is left to it (`Ok(false)`); a stale one,
-/// left by a server that was killed, is replaced.
+/// A server's pairing socket. A request that comes before
+/// [`PairSocket::answer`] waits for it.
+pub struct PairSocket {
+    #[cfg(unix)]
+    listener: tokio::net::UnixListener,
+}
+
 #[cfg(unix)]
-pub fn listen(dir: &Path, issue: Issue, fingerprint: Option<String>) -> io::Result<bool> {
-    use std::os::unix::fs::PermissionsExt;
-    ztop_core::paths::create_private_dir(dir)?;
-    let path = socket_path(dir);
-    if path.exists() {
-        if std::os::unix::net::UnixStream::connect(&path).is_ok() {
-            return Ok(false);
+impl PairSocket {
+    /// Open `dir/pair.sock`. One that another live server already answers
+    /// on is left to it (`Ok(None)`); a stale one, left by a server that
+    /// was killed, is replaced.
+    pub fn open(dir: &Path) -> io::Result<Option<Self>> {
+        use std::os::unix::fs::PermissionsExt;
+        ztop_core::paths::create_private_dir(dir)?;
+        let path = socket_path(dir);
+        if path.exists() {
+            if std::os::unix::net::UnixStream::connect(&path).is_ok() {
+                return Ok(None);
+            }
+            std::fs::remove_file(&path)?;
         }
-        std::fs::remove_file(&path)?;
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Some(Self { listener }))
     }
-    let listener = tokio::net::UnixListener::bind(&path)?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    tokio::spawn(async move {
-        loop {
-            let stream = match listener.accept().await {
-                Ok((stream, _)) => stream,
-                Err(error) => {
-                    eprintln!("ztop: the pairing socket failed to accept: {error}");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-            };
-            let issue = issue.clone();
-            let fingerprint = fingerprint.clone();
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(REQUEST_DEADLINE, answer(stream, issue, fingerprint))
-                    .await;
-            });
-        }
-    });
-    Ok(true)
+
+    /// Answer requests with `issue`, in the background, for as long as
+    /// the runtime runs.
+    pub fn answer(self, issue: Issue, fingerprint: Option<String>) {
+        tokio::spawn(async move {
+            loop {
+                let stream = match self.listener.accept().await {
+                    Ok((stream, _)) => stream,
+                    Err(error) => {
+                        eprintln!("ztop: the pairing socket failed to accept: {error}");
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                        continue;
+                    }
+                };
+                let issue = issue.clone();
+                let fingerprint = fingerprint.clone();
+                tokio::spawn(async move {
+                    let _ =
+                        tokio::time::timeout(REQUEST_DEADLINE, answer(stream, issue, fingerprint))
+                            .await;
+                });
+            }
+        });
+    }
 }
 
 #[cfg(not(unix))]
-pub fn listen(_dir: &Path, _issue: Issue, _fingerprint: Option<String>) -> io::Result<bool> {
-    Ok(false)
+impl PairSocket {
+    pub fn open(_dir: &Path) -> io::Result<Option<Self>> {
+        Ok(None)
+    }
+
+    pub fn answer(self, _issue: Issue, _fingerprint: Option<String>) {}
 }
 
 /// Answer one request, from this user only.
@@ -231,12 +249,14 @@ mod tests {
         let auth = shared_auth();
         let held = auth.clone();
         let issue = issuer(move |rights| start_on(&held, rights), false, false);
-        assert!(listen(&dir, issue, Some("SHA256:ab".to_string())).expect("listen"));
+        let socket = PairSocket::open(&dir).expect("open").expect("ours");
+        // A request that comes early waits for the server.
         let asked = dir.clone();
-        let offer = tokio::task::spawn_blocking(move || request(&asked, false))
-            .await
-            .expect("join")
-            .expect("a code");
+        let early = tokio::task::spawn_blocking(move || request(&asked, false));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!early.is_finished());
+        socket.answer(issue, Some("SHA256:ab".to_string()));
+        let offer = early.await.expect("join").expect("a code");
         assert_eq!(offer.fingerprint.as_deref(), Some("SHA256:ab"));
         assert_eq!(offer.valid_seconds, 300);
         let token = auth
@@ -273,8 +293,10 @@ mod tests {
         let auth = shared_auth();
         let held = auth.clone();
         let issue = issuer(move |rights| start_on(&held, rights), true, true);
-        assert!(listen(&dir, issue.clone(), None).expect("replaces the stale socket"));
-        assert!(!listen(&dir, issue, None).expect("a live one is kept"));
+        let socket = PairSocket::open(&dir).expect("replaces the stale socket");
+        socket.expect("ours").answer(issue, None);
+        let second = PairSocket::open(&dir).expect("looks");
+        assert!(second.is_none(), "a live one is kept");
         let asked = dir.clone();
         let offer = tokio::task::spawn_blocking(move || request(&asked, true))
             .await

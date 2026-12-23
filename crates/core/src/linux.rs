@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Linux collectors: pure text parsers plus the live `/proc` reader.
+//! The Linux collector: text parsers, one assembler, and two sources.
 //!
-//! Decision 0007 splits Linux sourcing in two. The parsers in this module
-//! are pure functions over the verbatim text of one source file, so they
-//! run and are tested identically on every machine: the tests at the
-//! bottom cover edge cases with short synthetic texts, and the
-//! integration tests in `crates/core/tests/linux_fixtures.rs` pin every
-//! parsed field against the recorded fixtures under `tests/fixtures/`.
-//! The live collector is cfg-gated to Linux builds and feeds the same
-//! parsers from `/proc` and `/sys`.
+//! - The parsers in this module are pure functions over the verbatim text
+//!   of one file (decision 0007), so they run and are tested identically
+//!   on every machine: the tests at the bottom cover edge cases with short
+//!   synthetic texts, and `crates/core/tests/linux_fixtures.rs` pins every
+//!   parsed field against the recorded fixtures under `tests/fixtures/`.
+//! - `assemble` builds a sample from whatever source it is given
+//!   (decision 0086).
+//! - `live` is the running host, built on Linux only; `replay` is a
+//!   recorded fixture, on every platform.
 //!
 //! Reading notes:
 //! - CPU times arrive in jiffies and are converted with [`USER_HZ`], the
@@ -18,8 +19,9 @@
 //!   system cannot give back without swapping; [`Memory::free`] stays the
 //!   literal `MemFree` value. Memory values are recorded in KiB by the
 //!   kernel and converted to bytes here.
-//! - The process user is the numeric uid from `status`; mapping uid to a
-//!   name would need `/etc/passwd`, which the fixtures do not record.
+//! - The process user is the uid from `status`. The live source names it
+//!   from the password database, which the fixtures do not record, so a
+//!   replay shows the number.
 //! - Per-core frequencies are not read: `/proc/cpuinfo` carries them only
 //!   on some kernels; a block without a `cpu MHz` line reports
 //!   unavailable.
@@ -27,18 +29,11 @@
 //!   process CPU percentages start at 0.0 and later samples report the
 //!   share of wall time since the previous sample, like `htop`.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-
-use crate::fixture::{Fixture, FixtureError};
-#[cfg(any(target_os = "linux", test))]
-use crate::model::core_percents;
+use crate::fixture::FixtureError;
 use crate::model::{
-    AppleSilicon, Container, Cpu, CpuTimes, Disk, Memory, Metric, NetIf, Pressure, Process,
-    ProcessIo, Psi, PsiAvg, Sample, Sensors, Unit,
+    Battery, BatteryState, Container, CpuTimes, Disk, Fan, Memory, Metric, NetIf, Process,
+    ProcessIo, Psi, PsiAvg, TempSensor, Unit, core_percents,
 };
-#[cfg(any(target_os = "linux", test))]
-use crate::model::{Battery, BatteryState, Fan, TempSensor};
 
 /// Jiffies per second: the fixed `USER_HZ` of the kernel/user ABI.
 const USER_HZ: f64 = 100.0;
@@ -128,8 +123,7 @@ pub fn parse_proc_stat(text: &str) -> Option<ProcStat> {
 /// Per-core busy and per-state shares for the live sampler, with a core
 /// that is offline now or was offline in the previous sample reporting
 /// zeros: counters accumulated since boot are not an interval.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn live_core_percents(
+pub(crate) fn core_rates(
     current: &[CpuTimes],
     current_offline: &[usize],
     previous: &[CpuTimes],
@@ -339,13 +333,16 @@ fn system_text(osrelease: &str) -> String {
 /// layout are skipped. The live collector resolves links and aliases
 /// first ([`parse_proc_mounts_with`]).
 pub fn parse_proc_mounts(text: &str) -> std::collections::HashMap<String, String> {
-    parse_proc_mounts_with(text, |source, _| {
-        source
-            .rsplit('/')
-            .next()
-            .filter(|name| !name.is_empty())
-            .map(str::to_string)
-    })
+    parse_proc_mounts_with(text, |source, _| device_basename(source))
+}
+
+/// The last component of a `/dev/...` path.
+fn device_basename(source: &str) -> Option<String> {
+    source
+        .rsplit('/')
+        .next()
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
 }
 
 /// [`parse_proc_mounts`] with the device naming supplied: `resolve`
@@ -399,56 +396,12 @@ fn unescape_mount_field(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The kernel name of the block device behind a `/dev/...` mount
-/// source, on the live host: links (`/dev/mapper/*`, `/dev/disk/by-*`)
-/// resolve to their target (`dm-0`, `sda1`), and an alias with no node
-/// (`/dev/root`) resolves through the mount point's device number in
-/// `/sys/dev/block`.
-#[cfg(target_os = "linux")]
-fn live_device_name(source: &str, mount: &str) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let name_of = |path: &Path| path.file_name()?.to_str().map(str::to_string);
-    if let Ok(path) = std::fs::canonicalize(source) {
-        return name_of(&path);
-    }
-    let dev = std::fs::metadata(mount).ok()?.dev();
-    let (major, minor) = (libc::major(dev), libc::minor(dev));
-    let link = std::fs::read_link(format!("/sys/dev/block/{major}:{minor}")).ok()?;
-    name_of(&link)
-}
-
-/// Capacity of one mounted filesystem via `statvfs`.
-///
-/// Returns `(total, used, usage_pct)`. Used is the capacity not
-/// available to unprivileged users: `f_frsize * (f_blocks - f_bavail)`.
-/// The numeric fields are zero when `statvfs` fails. Field widths
-/// differ between macOS (`u32`) and Linux (`u64`), so every value is
-/// cast to `u64` first.
-#[cfg(target_os = "linux")]
-fn disk_usage(mount: &str) -> (u64, u64, f64) {
-    let mut st = unsafe { std::mem::zeroed::<libc::statvfs>() };
-    let path = std::ffi::CString::new(mount).unwrap_or_default();
-    let rc = unsafe { libc::statvfs(path.as_ptr(), &mut st) };
-    if rc != 0 {
-        return (0, 0, 0.0);
-    }
-    let total = (st.f_frsize as u64) * (st.f_blocks as u64);
-    let avail = (st.f_frsize as u64) * (st.f_bavail as u64);
-    let used = total.saturating_sub(avail);
-    let pct = if total > 0 {
-        used as f64 / total as f64 * 100.0
-    } else {
-        0.0
-    };
-    (total, used, pct)
-}
-
 /// Parses `/proc/diskstats`, with mount points from `mounts`.
 ///
 /// The kernel counts 512-byte sectors regardless of the device's real
 /// sector size, so both byte totals are sector counts times 512. Usage
 /// stays zeroed here so fixture replay never touches the host's
-/// filesystems; the live collectors fill it with `disk_usage`. Lines
+/// filesystems; the live source fills it through `statvfs`. Lines
 /// that do not follow the field layout are skipped: device sets
 /// legitimately differ between hosts.
 pub fn parse_proc_diskstats(
@@ -576,11 +529,7 @@ pub(crate) struct PidStat {
     /// The kernel's per-task flags (`stat` field 9); [`PF_KTHREAD`]
     /// marks a kernel thread.
     pub(crate) flags: u64,
-    // Read only by the live collector's CPU-percentage deltas, which do
-    // not compile on non-Linux hosts.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) utime_jiffies: u64,
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     pub(crate) stime_jiffies: u64,
     /// Scheduling priority (`stat` field 18).
     pub(crate) priority: i32,
@@ -632,10 +581,6 @@ fn parse_pid_stat(text: &str) -> Option<PidStat> {
         processor,
     })
 }
-
-/// The page size of the hosts the fixtures were recorded on, which
-/// replay assumes (decision 0014). The live collector asks the kernel.
-const RECORDED_PAGE_SIZE: u64 = 4096;
 
 /// Shared memory bytes from one process's `statm` file: the third field
 /// (shared pages) times `page_size`.
@@ -690,7 +635,6 @@ pub(crate) fn parse_pid_io(text: &str) -> Option<PidIo> {
 /// interval is known and positive. A counter that went backwards, which
 /// happens when a container's cgroup is reset, reports zero rather than
 /// a negative rate.
-#[cfg(any(target_os = "linux", test))]
 pub(crate) fn io_rates(
     current: Option<PidIo>,
     previous: Option<PidIo>,
@@ -719,7 +663,6 @@ pub(crate) fn io_rates(
 /// interface is recreated or a cgroup is reset, reports zero rather than
 /// a negative rate. The same rule underlies the per-process and
 /// per-disk rates.
-#[cfg(any(target_os = "linux", test))]
 fn counter_rate(current: u64, previous: Option<u64>, seconds: Option<f64>) -> Option<f64> {
     let secs = seconds?;
     if secs <= 0.0 {
@@ -981,25 +924,6 @@ fn process_row(
     }
 }
 
-/// Builds the process table from the recorded per-pid entries.
-///
-/// Only pids with a `status` or a `comm` produce a row; a `stat`-only
-/// entry carries no usable name.
-fn process_table(
-    pids: &BTreeMap<u32, PidData>,
-    total_mem_bytes: u64,
-    btime: Option<u64>,
-) -> Vec<Process> {
-    let mut rows = Vec::new();
-    for (pid, data) in pids {
-        if !has_row(data) {
-            continue;
-        }
-        rows.push(process_row(*pid, data, total_mem_bytes, 0.0, btime));
-    }
-    rows
-}
-
 /// Builds the [`Memory`] metrics from parsed `meminfo` values.
 ///
 /// `used` is `MemTotal - MemAvailable`: the memory a running system
@@ -1035,7 +959,6 @@ fn memory_from(mem: ProcMem) -> Memory {
 
 /// Labels one hwmon chip: the `name` file when present, else the
 /// directory name (`hwmon0`).
-#[cfg(any(target_os = "linux", test))]
 fn hwmon_label(dir_name: &str, files: &[(String, String)]) -> String {
     files
         .iter()
@@ -1045,11 +968,10 @@ fn hwmon_label(dir_name: &str, files: &[(String, String)]) -> String {
         .unwrap_or_else(|| dir_name.to_string())
 }
 
-/// Label for the `index`-th temperature input: its `tempN_label` file
-/// when present, else the chip label.
-#[cfg(any(target_os = "linux", test))]
-fn temp_label(chip: &str, files: &[(String, String)], index: usize) -> String {
-    let wanted = format!("temp{}_label", index + 1);
+/// Label for the temperature input `number`: its `tempN_label` file when
+/// present, else the chip label.
+fn temp_label(chip: &str, files: &[(String, String)], number: u32) -> String {
+    let wanted = format!("temp{number}_label");
     files
         .iter()
         .find(|(name, _)| name == &wanted)
@@ -1058,88 +980,68 @@ fn temp_label(chip: &str, files: &[(String, String)], index: usize) -> String {
         .unwrap_or_else(|| chip.to_string())
 }
 
+/// The `N` of a numbered hwmon attribute such as `temp12_input`.
+fn hwmon_number(name: &str, prefix: &str, suffix: &str) -> Option<u32> {
+    let number = name.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    number
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| number.parse().ok())?
+}
+
 /// Parses one hwmon directory's `tempN_input`/`fanN_input` files.
 ///
 /// Files arrive as `(file name, contents)` pairs; a `tempN_label` file
-/// overrides the chip label for that sensor. The kernel reports
+/// overrides the chip label for that sensor. Sensors come out in the
+/// order of their numbers, which may have gaps. The kernel reports
 /// temperatures in millidegrees, which are converted to degrees.
-#[cfg(any(target_os = "linux", test))]
 fn parse_hwmon(dir_name: &str, files: &[(String, String)]) -> (Vec<TempSensor>, Vec<Fan>) {
     let chip = hwmon_label(dir_name, files);
-    let mut temps: Vec<(&str, Metric)> = Vec::new();
-    let mut fans: Vec<(&str, Metric)> = Vec::new();
-    for (name, text) in files {
-        let value = text.trim();
-        let temp_index = name
-            .strip_prefix("temp")
-            .and_then(|rest| rest.strip_suffix("_input"));
-        let fan_index = name
-            .strip_prefix("fan")
-            .and_then(|rest| rest.strip_suffix("_input"));
-        if let Some(index) = temp_index {
-            if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(millidegrees) = value.parse::<f64>() else {
-                continue;
-            };
-            temps.push((
-                name,
-                Metric::available(millidegrees / 1000.0, Unit::Celsius),
-            ));
-        } else if let Some(index) = fan_index {
-            if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            let Ok(rpm) = value.parse::<f64>() else {
-                continue;
-            };
-            fans.push((name, Metric::available(rpm, Unit::RevolutionsPerMinute)));
-        }
-    }
-    temps.sort_by_key(|(name, _)| *name);
-    let temps = temps
+    let inputs = |prefix: &str| {
+        let mut inputs: Vec<(u32, f64)> = files
+            .iter()
+            .filter_map(|(name, text)| {
+                let number = hwmon_number(name, prefix, "_input")?;
+                Some((number, text.trim().parse().ok()?))
+            })
+            .collect();
+        inputs.sort_by_key(|(number, _)| *number);
+        inputs
+    };
+    let temps = inputs("temp")
         .into_iter()
-        .enumerate()
-        .map(|(index, (_, celsius))| TempSensor {
-            label: temp_label(chip.as_str(), files, index),
-            celsius,
+        .map(|(number, millidegrees)| TempSensor {
+            label: temp_label(&chip, files, number),
+            celsius: Metric::available(millidegrees / 1000.0, Unit::Celsius),
         })
         .collect();
-    fans.sort_by_key(|(name, _)| *name);
-    let fans = fans
+    let fans = inputs("fan")
         .into_iter()
         .map(|(_, rpm)| Fan {
             label: chip.clone(),
-            rpm,
+            rpm: Metric::available(rpm, Unit::RevolutionsPerMinute),
         })
         .collect();
     (temps, fans)
 }
 
-/// Whether the live collector reads this hwmon attribute: exactly the
+/// Whether the collector reads this hwmon attribute: exactly the
 /// files [`parse_hwmon`] uses (`name`, `tempN_input`, `tempN_label`,
 /// `fanN_input`).
-#[cfg(any(target_os = "linux", test))]
 fn hwmon_file_is_read(name: &str) -> bool {
-    let numbered = |prefix: &str, suffix: &str| {
-        name.strip_prefix(prefix)
-            .and_then(|rest| rest.strip_suffix(suffix))
-            .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
-    };
+    let numbered = |prefix, suffix| hwmon_number(name, prefix, suffix).is_some();
     name == "name"
         || numbered("temp", "_input")
         || numbered("temp", "_label")
         || numbered("fan", "_input")
 }
 
-/// Whether the live collector reads this power-supply attribute:
+/// Whether the collector reads this power-supply attribute:
 /// exactly the files [`parse_power_supply`] uses.
-#[cfg(any(target_os = "linux", test))]
 fn power_supply_file_is_read(name: &str) -> bool {
     matches!(
         name,
-        "capacity" | "status" | "power_now" | "current_now" | "voltage_now"
+        "capacity" | "scope" | "status" | "power_now" | "current_now" | "voltage_now"
     )
 }
 
@@ -1147,8 +1049,15 @@ fn power_supply_file_is_read(name: &str) -> bool {
 ///
 /// Returns `None` when the supply reports no `capacity`, which is how
 /// mains adapters look; a battery always reports its charge percentage.
-#[cfg(any(target_os = "linux", test))]
+/// A battery whose `scope` is `Device` belongs to a mouse, a keyboard, or
+/// another peripheral, not to this host.
 fn parse_power_supply(files: &[(String, String)]) -> Option<Battery> {
+    if files
+        .iter()
+        .any(|(name, text)| name == "scope" && text.trim() == "Device")
+    {
+        return None;
+    }
     let capacity = files
         .iter()
         .find(|(name, _)| name == "capacity")
@@ -1168,7 +1077,6 @@ fn parse_power_supply(files: &[(String, String)]) -> Option<Battery> {
 /// Battery power in watts: `power_now` in microwatts, or `current_now`
 /// times `voltage_now` (microamps times microvolts) when the driver
 /// reports those instead.
-#[cfg(any(target_os = "linux", test))]
 fn power_watts(files: &[(String, String)]) -> Metric {
     let read = |file: &str| -> Option<u64> {
         files
@@ -1189,7 +1097,6 @@ fn power_watts(files: &[(String, String)]) -> Metric {
 }
 
 /// Parses the `status` file of a power supply into a [`BatteryState`].
-#[cfg(any(target_os = "linux", test))]
 fn battery_state(text: &str) -> BatteryState {
     match text.trim() {
         "Charging" => BatteryState::Charging,
@@ -1197,43 +1104,6 @@ fn battery_state(text: &str) -> BatteryState {
         "Full" => BatteryState::Full,
         _ => BatteryState::Unknown,
     }
-}
-
-/// Splits a per-pid entry name like `proc-42-status` into id and kind.
-///
-/// Task entries name the thread group too: `proc-300-task-301-stat` is
-/// task 301 of process 300, recorded as a thread row. The result is the
-/// id to key the row by (the tid for a task entry), the kind, and, for
-/// a task entry, the thread group's pid.
-fn split_pid_entry(name: &str) -> Option<(u32, &'static str, Option<u32>)> {
-    let rest = name.strip_prefix("proc-")?;
-    let (pid, kind) = rest.split_once('-')?;
-    if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let pid: u32 = pid.parse().ok()?;
-    if let Some((tid, kind)) = kind
-        .strip_prefix("task-")
-        .and_then(|rest| rest.split_once('-'))
-    {
-        let tid: u32 = tid.parse().ok()?;
-        let kind: &'static str = match kind {
-            "stat" => "stat",
-            "status" => "status",
-            "comm" => "comm",
-            _ => return None,
-        };
-        return Some((tid, kind, Some(pid)));
-    }
-    let kind: &'static str = match kind {
-        "stat" => "stat",
-        "status" => "status",
-        "comm" => "comm",
-        "cmdline" => "cmdline",
-        "io" => "io",
-        _ => return None,
-    };
-    Some((pid, kind, None))
 }
 
 /// Building a [`Sample`] from a fixture directory failed.
@@ -1262,7 +1132,7 @@ pub enum FixtureSampleError {
     },
 }
 
-pub(crate) fn missing_source(name: &'static str) -> FixtureSampleError {
+pub(crate) fn missing_source(name: &str) -> FixtureSampleError {
     FixtureSampleError::MissingSource {
         name: name.to_string(),
     }
@@ -1274,873 +1144,14 @@ pub(crate) fn bad_source(name: &str) -> FixtureSampleError {
     }
 }
 
-/// Builds a [`Sample`] from a recorded fixture directory.
-///
-/// The directory is one [`Fixture`] capture (see `ztop capture`): a
-/// `manifest.json` plus the verbatim text of each recorded source under
-/// `data/`. The hostname comes from the directory name, the timestamp
-/// from the manifest, and per-process CPU percentages are 0.0 because a
-/// fixture has no interval to measure against. This is the path the test
-/// suite and the Linux CI smoke test use.
-///
-/// # Errors
-///
-/// Returns [`FixtureSampleError`] when reading the fixture fails, a
-/// required source is missing, or a required source does not parse.
-pub fn sample_from_fixture(dir: &Path) -> Result<Sample, FixtureSampleError> {
-    let fixture = Fixture::open(dir)?;
-    let mut stat = None;
-    let mut meminfo = None;
-    let mut loadavg = None;
-    let mut loadavg_entities = None;
-    let mut cpuinfo = None;
-    let mut uptime = None;
-    let mut disks = None;
-    let mut net = None;
-    let mut pressure_cpu = None;
-    let mut pressure_memory = None;
-    let mut pressure_io = None;
-    let mut pids: BTreeMap<u32, PidData> = BTreeMap::new();
-
-    for name in fixture.entry_names() {
-        if let Some((id, kind, group)) = split_pid_entry(name) {
-            let text = fixture.entry_text(name)?;
-            let data = pids.entry(id).or_default();
-            if let Some(group) = group {
-                data.is_thread = true;
-                data.tgid = Some(group);
-            }
-            match kind {
-                "stat" => data.stat = parse_pid_stat(&text),
-                "status" => data.status = Some(parse_pid_status(&text)),
-                "comm" => data.comm = Some(text),
-                "cmdline" => data.command = parse_pid_cmdline(&text),
-                "io" => data.io = parse_pid_io(&text),
-                "statm" => data.statm = parse_pid_statm(&text, RECORDED_PAGE_SIZE),
-                "cgroup" => data.cgroup = detect_container(&text),
-                _ => {}
-            }
-            continue;
-        }
-        let text = fixture.entry_text(name)?;
-        match name {
-            "proc-stat" => {
-                stat = Some(parse_proc_stat(&text).ok_or_else(|| bad_source(name))?);
-            }
-            "proc-meminfo" => {
-                meminfo = Some(parse_proc_meminfo(&text).ok_or_else(|| bad_source(name))?);
-            }
-            "proc-loadavg" => {
-                loadavg = Some(parse_proc_loadavg(&text).ok_or_else(|| bad_source(name))?);
-                loadavg_entities = parse_proc_loadavg_entities(&text);
-            }
-            "proc-cpuinfo" => cpuinfo = Some(text),
-            "proc-uptime" => {
-                uptime = Some(parse_proc_uptime(&text).ok_or_else(|| bad_source(name))?);
-            }
-            "proc-diskstats" => {
-                let mounts_text = fixture.entry_text("proc-mounts").unwrap_or_default();
-                disks = Some(parse_proc_diskstats(
-                    &text,
-                    &parse_proc_mounts(&mounts_text),
-                ));
-            }
-            "proc-net-dev" => net = Some(parse_proc_net_dev(&text)),
-            "proc-pressure-cpu" => pressure_cpu = parse_pressure(&text),
-            "proc-pressure-memory" => pressure_memory = parse_pressure(&text),
-            "proc-pressure-io" => pressure_io = parse_pressure(&text),
-            _ => {}
-        }
-    }
-
-    let stat = stat.ok_or_else(|| missing_source("proc-stat"))?;
-    let meminfo = meminfo.ok_or_else(|| missing_source("proc-meminfo"))?;
-    let loadavg = loadavg.ok_or_else(|| missing_source("proc-loadavg"))?;
-    let uptime = uptime.ok_or_else(|| missing_source("proc-uptime"))?;
-    // Pressure is optional: older captures have no pressure files, and
-    // one file without the others shows nothing rather than a half
-    // picture.
-    let pressure = match (pressure_cpu, pressure_memory, pressure_io) {
-        (Some(cpu), Some(memory), Some(io)) => Some(Pressure { cpu, memory, io }),
-        _ => None,
-    };
-
-    Ok(Sample {
-        timestamp_ms: fixture.manifest().captured_at_unix * 1000,
-        hostname: dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("unknown")
-            .to_string(),
-        system: system_text(
-            &fixture
-                .entry_text("proc-sys-kernel-osrelease")
-                .unwrap_or_default(),
-        ),
-        cpu: Cpu {
-            busy_percent: vec![0.0; stat.cores.len()],
-            state_percent: vec![CpuTimes::default(); stat.cores.len()],
-            cores: stat.cores,
-            frequency_mhz: cpuinfo
-                .map(|text| parse_cpuinfo_frequencies(&text))
-                .unwrap_or_default(),
-            offline: stat.offline,
-        },
-        memory: memory_from(meminfo),
-        load_avg: loadavg,
-        uptime: Metric::available(uptime, Unit::Seconds),
-        threads: match loadavg_entities {
-            Some((_, total)) => Metric::available(total as f64, Unit::Count),
-            None => Metric::unavailable(Unit::Count),
-        },
-        kernel_threads: Metric::available(
-            pids.iter()
-                .filter(|(pid, data)| has_row(data) && is_kernel_thread(**pid, data))
-                .count() as f64,
-            Unit::Count,
-        ),
-        processes: process_table(&pids, meminfo.total, stat.btime),
-        disks: disks.unwrap_or_default(),
-        net: net.unwrap_or_default(),
-        sensors: Sensors {
-            temps: Vec::new(),
-            fans: Vec::new(),
-            battery: None,
-            ..Sensors::default()
-        },
-        apple_silicon: AppleSilicon::default(),
-        // Recorded captures predate GPU collection: a replay shows no
-        // GPU rows rather than a half-populated picture (decision 0034).
-        gpus: Vec::new(),
-        pressure,
-    })
-}
-
-// Per-core busy percentages between the previous and current core times
-// are defined in `model` (`core_percents`) so the macOS collector shares
-// it.
+pub(crate) mod assemble;
+#[cfg(target_os = "linux")]
+mod live;
+mod replay;
 
 #[cfg(target_os = "linux")]
 pub use live::LinuxCollector;
-
-/// The live Linux collector: feeds the parsers from a running host.
-#[cfg(target_os = "linux")]
-mod live {
-    use std::collections::{BTreeMap, HashMap};
-    use std::fs;
-    use std::path::Path;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-
-    use super::{
-        CpuTimes, PidData, PidIo, PidStat, USER_HZ, counter_rate, detect_container, disk_usage,
-        has_row, hwmon_file_is_read, io_rates, is_kernel_thread, live_core_percents,
-        live_device_name, memory_from, parse_cpuinfo_frequencies, parse_hwmon, parse_pid_cmdline,
-        parse_pid_io, parse_pid_stat, parse_pid_statm, parse_pid_status, parse_power_supply,
-        parse_pressure, parse_proc_diskstats, parse_proc_loadavg, parse_proc_loadavg_entities,
-        parse_proc_meminfo, parse_proc_mounts_with, parse_proc_net_dev, parse_proc_stat,
-        parse_proc_uptime, power_supply_file_is_read, process_row, system_text,
-    };
-    use crate::collector::{CollectError, Collector};
-    use crate::model::{
-        AppleSilicon, Cpu, Fan, Metric, Pressure, Process, Sample, Sensors, TempSensor, Unit,
-    };
-
-    /// Reads `/proc` and `/sys` on the running Linux host.
-    ///
-    /// Process CPU percentages are measured between process scans: the
-    /// first sample reports 0.0 for every process, later samples the
-    /// share of wall time since the previous scan, like `htop`.
-    #[derive(Debug)]
-    pub struct LinuxCollector {
-        prev: Option<Prev>,
-        /// The last process scan, for rates and for repeating the list
-        /// between scans.
-        scan: Option<Scan>,
-        /// Read every task as a thread row; see `want_threads`.
-        threads: bool,
-        /// How old the last scan may be before a sample scans again.
-        process_every: Duration,
-        /// User names by uid, resolved once each.
-        users: HashMap<u64, String>,
-        /// The kernel's page size, for `statm`.
-        page_size: u64,
-    }
-
-    impl Default for LinuxCollector {
-        fn default() -> Self {
-            Self {
-                prev: None,
-                scan: None,
-                threads: true,
-                process_every: Duration::ZERO,
-                users: HashMap::new(),
-                page_size: page_size(),
-            }
-        }
-    }
-
-    /// The kernel's page size: 4 KiB on most hosts, 16 KiB or 64 KiB on
-    /// some arm64 kernels (audit F-26).
-    fn page_size() -> u64 {
-        let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if size > 0 { size as u64 } else { 4096 }
-    }
-
-    /// One process scan: when it ran, its rows, and the per-pid
-    /// counters the next scan's rates start from.
-    #[derive(Debug, Clone)]
-    struct Scan {
-        at: Instant,
-        /// Whether this scan read thread rows.
-        threads: bool,
-        rows: Vec<Process>,
-        kernel_threads: usize,
-        pids: HashMap<u32, PidStat>,
-        ios: HashMap<u32, PidIo>,
-    }
-
-    /// The name of `uid` from the password database, or the number
-    /// when it has none (a container's user, or no NSS).
-    fn user_name(uid: u64) -> String {
-        let Ok(id) = libc::uid_t::try_from(uid) else {
-            return uid.to_string();
-        };
-        let mut buffer = vec![0u8; 4096];
-        loop {
-            let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
-            let mut found: *mut libc::passwd = std::ptr::null_mut();
-            let rc = unsafe {
-                libc::getpwuid_r(
-                    id,
-                    &mut entry,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len(),
-                    &mut found,
-                )
-            };
-            if rc == libc::ERANGE && buffer.len() < 1 << 20 {
-                buffer.resize(buffer.len() * 4, 0);
-                continue;
-            }
-            if rc != 0 || found.is_null() || entry.pw_name.is_null() {
-                return uid.to_string();
-            }
-            let name = unsafe { std::ffi::CStr::from_ptr(entry.pw_name) };
-            return match name.to_str() {
-                Ok(name) if !name.is_empty() => name.to_string(),
-                _ => uid.to_string(),
-            };
-        }
-    }
-
-    /// One per-process file as text: read as bytes and converted
-    /// lossily, so a name with invalid UTF-8 (which `stat`, `status`
-    /// and `comm` all carry) no longer fails every read and hides the
-    /// process's owner, state and usage (audit F-04).
-    fn read_lossy(path: &Path) -> Option<String> {
-        fs::read(path)
-            .ok()
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-    }
-
-    /// State from the previous sample needed for rates.
-    #[derive(Debug, Clone)]
-    struct Prev {
-        at: Instant,
-        cores: Vec<CpuTimes>,
-        /// Core numbers offline in the previous sample.
-        offline: Vec<usize>,
-        /// Per-device byte counters keyed by device name.
-        disks: HashMap<String, (u64, u64)>,
-        /// Per-interface byte counters keyed by interface name.
-        net: HashMap<String, (u64, u64)>,
-    }
-
-    impl LinuxCollector {
-        /// Whether the last scan may stand in for a new one at `now`:
-        /// it read what is wanted now and is younger than the interval
-        /// asked for.
-        fn scan_is_fresh(&self, now: Instant) -> bool {
-            self.scan.as_ref().is_some_and(|scan| {
-                scan.threads == self.threads
-                    && !self.process_every.is_zero()
-                    && now.duration_since(scan.at) < self.process_every
-            })
-        }
-
-        /// Read every process (and, with `threads`, every task) on this
-        /// host into rows, with CPU and I/O rates since the previous
-        /// scan.
-        fn scan_processes(
-            &mut self,
-            root: &Path,
-            now: Instant,
-            total_mem_bytes: u64,
-            btime: Option<u64>,
-        ) -> Result<Scan, CollectError> {
-            let mut pids: BTreeMap<u32, PidData> = BTreeMap::new();
-            for entry in fs::read_dir(root)? {
-                let entry = entry?;
-                let file_name = entry.file_name();
-                let Some(name) = file_name.to_str() else {
-                    continue;
-                };
-                if !name.bytes().all(|b| b.is_ascii_digit()) {
-                    continue;
-                }
-                let Ok(pid) = name.parse::<u32>() else {
-                    continue;
-                };
-                let base = entry.path();
-                let data = pids.entry(pid).or_default();
-                data.stat = read_lossy(&base.join("stat")).and_then(|text| parse_pid_stat(&text));
-                data.status = read_lossy(&base.join("status")).map(|text| parse_pid_status(&text));
-                data.comm = read_lossy(&base.join("comm"));
-                // The full command line; argv may hold any bytes, so a
-                // non-UTF-8 argument reads lossily instead of losing the
-                // whole line.
-                data.command =
-                    read_lossy(&base.join("cmdline")).and_then(|text| parse_pid_cmdline(&text));
-                data.io = read_lossy(&base.join("io")).and_then(|text| parse_pid_io(&text));
-                data.statm = read_lossy(&base.join("statm"))
-                    .and_then(|text| parse_pid_statm(&text, self.page_size));
-                // Container membership: tasks of a process share its
-                // cgroup, so the group's value is cloned here (before
-                // the task loop re-borrows the map) and copied onto the
-                // thread rows below rather than re-read per task.
-                data.cgroup =
-                    read_lossy(&base.join("cgroup")).and_then(|text| detect_container(&text));
-                if !self.threads {
-                    continue;
-                }
-                let group_container = data.cgroup.clone();
-                // Thread rows: every numeric task below the process
-                // except the leader (the process's own row) becomes a
-                // row of its own, keyed by tid; the group travels in
-                // `tgid` because a task's `PPid` is the process's
-                // parent, not the group.
-                for task in read_dir_names(&base.join("task")) {
-                    let Ok(tid) = task.parse::<u32>() else {
-                        continue;
-                    };
-                    if tid == pid {
-                        continue;
-                    }
-                    let task_base = base.join("task").join(&task);
-                    let thread = pids.entry(tid).or_default();
-                    thread.is_thread = true;
-                    thread.tgid = Some(pid);
-                    thread.cgroup = group_container.clone();
-                    thread.stat =
-                        read_lossy(&task_base.join("stat")).and_then(|text| parse_pid_stat(&text));
-                    thread.status =
-                        read_lossy(&task_base.join("status")).map(|text| parse_pid_status(&text));
-                    thread.comm = read_lossy(&task_base.join("comm"));
-                }
-            }
-
-            let previous = self.scan.as_ref();
-            let secs = previous.map(|scan| now.duration_since(scan.at).as_secs_f64());
-            let mut rows: Vec<Process> = Vec::new();
-            let mut kernel_threads = 0;
-            for (pid, data) in &pids {
-                // A process that exited during the scan leaves an entry
-                // with nothing readable: no row for it (audit F-25).
-                if !has_row(data) {
-                    continue;
-                }
-                let cpu_percent = match (previous, data.stat.as_ref(), secs) {
-                    (Some(previous), Some(current), Some(secs)) if secs > 0.0 => {
-                        let ticks = match previous.pids.get(pid) {
-                            Some(old) => current
-                                .utime_jiffies
-                                .saturating_sub(old.utime_jiffies)
-                                .saturating_add(
-                                    current.stime_jiffies.saturating_sub(old.stime_jiffies),
-                                ),
-                            None => 0,
-                        };
-                        ticks as f64 / USER_HZ / secs * 100.0
-                    }
-                    _ => 0.0,
-                };
-                let mut row = process_row(*pid, data, total_mem_bytes, cpu_percent, btime);
-                if let Some(uid) = data.status.as_ref().and_then(|status| status.uid) {
-                    row.user = self
-                        .users
-                        .entry(uid)
-                        .or_insert_with(|| user_name(uid))
-                        .clone();
-                }
-                let (read_rate, write_rate) = io_rates(
-                    data.io,
-                    previous.and_then(|scan| scan.ios.get(pid)).copied(),
-                    secs,
-                );
-                row.io.read_rate = read_rate;
-                row.io.write_rate = write_rate;
-                if is_kernel_thread(*pid, data) {
-                    kernel_threads += 1;
-                }
-                rows.push(row);
-            }
-            Ok(Scan {
-                at: now,
-                threads: self.threads,
-                rows,
-                kernel_threads,
-                pids: pids
-                    .iter()
-                    .filter_map(|(pid, data)| data.stat.as_ref().map(|stat| (*pid, *stat)))
-                    .collect(),
-                ios: pids
-                    .iter()
-                    .filter_map(|(pid, data)| data.io.map(|io| (*pid, io)))
-                    .collect(),
-            })
-        }
-    }
-
-    impl Collector for LinuxCollector {
-        fn want_threads(&mut self, wanted: bool) {
-            self.threads = wanted;
-        }
-
-        fn want_processes_every(&mut self, interval: Duration) {
-            self.process_every = interval;
-        }
-
-        fn sample(&mut self) -> Result<Sample, CollectError> {
-            let now = Instant::now();
-            let timestamp_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| CollectError::Unavailable {
-                    origin: "clock",
-                    what: "the wall clock",
-                })?
-                .as_millis() as u64;
-            let hostname = fs::read_to_string("/proc/sys/kernel/hostname")?
-                .trim()
-                .to_string();
-            let interval_secs = self
-                .prev
-                .as_ref()
-                .map(|prev| now.duration_since(prev.at).as_secs_f64());
-
-            let stat_text = fs::read_to_string("/proc/stat")?;
-            let stat = parse_proc_stat(&stat_text).ok_or(CollectError::Unavailable {
-                origin: "/proc/stat",
-                what: "CPU times",
-            })?;
-            let (per_core_percent, per_core_states) = match (self.prev.as_ref(), interval_secs) {
-                (Some(prev), Some(secs)) => {
-                    live_core_percents(&stat.cores, &stat.offline, &prev.cores, &prev.offline, secs)
-                }
-                _ => (
-                    vec![0.0; stat.cores.len()],
-                    vec![CpuTimes::default(); stat.cores.len()],
-                ),
-            };
-            let meminfo_text = fs::read_to_string("/proc/meminfo")?;
-            let meminfo = parse_proc_meminfo(&meminfo_text).ok_or(CollectError::Unavailable {
-                origin: "/proc/meminfo",
-                what: "memory",
-            })?;
-            let loadavg_text = fs::read_to_string("/proc/loadavg")?;
-            let load_avg = parse_proc_loadavg(&loadavg_text).ok_or(CollectError::Unavailable {
-                origin: "/proc/loadavg",
-                what: "load averages",
-            })?;
-            let uptime_text = fs::read_to_string("/proc/uptime")?;
-            let uptime = parse_proc_uptime(&uptime_text).ok_or(CollectError::Unavailable {
-                origin: "/proc/uptime",
-                what: "uptime",
-            })?;
-            let mut disks = fs::read_to_string("/proc/diskstats")
-                .ok()
-                .map(|disk_text| {
-                    let mounts_text = fs::read_to_string("/proc/mounts").unwrap_or_default();
-                    parse_proc_diskstats(
-                        &disk_text,
-                        &parse_proc_mounts_with(&mounts_text, live_device_name),
-                    )
-                })
-                .unwrap_or_default();
-            let mut net = fs::read_to_string("/proc/net/dev")
-                .ok()
-                .as_deref()
-                .map(parse_proc_net_dev)
-                .unwrap_or_default();
-            // Pressure stall information: all three files must read and
-            // parse; one missing (kernel without PSI, or PSI disabled)
-            // hides the meters rather than showing a half picture.
-            let pressure = read_pressure();
-
-            let mut temps: Vec<TempSensor> = Vec::new();
-            let mut fans: Vec<Fan> = Vec::new();
-            for hwmon in read_dir_names(Path::new("/sys/class/hwmon")) {
-                let dir = Path::new("/sys/class/hwmon").join(&hwmon);
-                let (mut chip_temps, mut chip_fans) =
-                    parse_hwmon(&hwmon, &read_pairs(&dir, hwmon_file_is_read));
-                temps.append(&mut chip_temps);
-                fans.append(&mut chip_fans);
-            }
-            let battery = read_dir_names(Path::new("/sys/class/power_supply"))
-                .iter()
-                .filter_map(|supply| {
-                    parse_power_supply(&read_pairs(
-                        &Path::new("/sys/class/power_supply").join(supply),
-                        power_supply_file_is_read,
-                    ))
-                })
-                .next();
-
-            let prev = self.prev.as_ref();
-
-            // Disk usage comes from `statvfs`, only on the live path: the
-            // fixture replay path keeps the parser pure so recorded samples
-            // replay deterministically. Rates reuse the counter-rate rule
-            // applied to the byte counters.
-            for disk in &mut disks {
-                let previous = prev.and_then(|prev| prev.disks.get(&disk.name));
-                disk.read_rate = counter_rate(
-                    disk.read_bytes,
-                    previous.map(|(read, _)| *read),
-                    interval_secs,
-                );
-                disk.write_rate = counter_rate(
-                    disk.write_bytes,
-                    previous.map(|(_, write)| *write),
-                    interval_secs,
-                );
-                if !disk.mount.is_empty() {
-                    let (total, used, pct) = disk_usage(&disk.mount);
-                    disk.total_bytes = total;
-                    disk.used_bytes = used;
-                    disk.usage_pct = pct;
-                }
-            }
-            for iface in &mut net {
-                let previous = prev.and_then(|prev| prev.net.get(&iface.name));
-                iface.rx_rate =
-                    counter_rate(iface.rx_bytes, previous.map(|(rx, _)| *rx), interval_secs);
-                iface.tx_rate =
-                    counter_rate(iface.tx_bytes, previous.map(|(_, tx)| *tx), interval_secs);
-            }
-
-            // The process list: scanned afresh unless the last scan is
-            // younger than the interval asked for, in which case its
-            // rows are repeated (audit F-28).
-            if !self.scan_is_fresh(now) {
-                let scan =
-                    self.scan_processes(Path::new("/proc"), now, meminfo.total, stat.btime)?;
-                self.scan = Some(scan);
-            }
-            let scan = self.scan.as_ref().expect("scanned above");
-            let processes = scan.rows.clone();
-            let kernel_threads = scan.kernel_threads;
-            self.prev = Some(Prev {
-                at: now,
-                cores: stat.cores.clone(),
-                offline: stat.offline.clone(),
-                disks: disks
-                    .iter()
-                    .map(|disk| (disk.name.clone(), (disk.read_bytes, disk.write_bytes)))
-                    .collect(),
-                net: net
-                    .iter()
-                    .map(|iface| (iface.name.clone(), (iface.rx_bytes, iface.tx_bytes)))
-                    .collect(),
-            });
-
-            Ok(Sample {
-                timestamp_ms,
-                hostname,
-                system: system_text(
-                    &fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
-                ),
-                cpu: Cpu {
-                    busy_percent: per_core_percent,
-                    state_percent: per_core_states,
-                    cores: stat.cores,
-                    frequency_mhz: parse_cpuinfo_frequencies(
-                        &fs::read_to_string("/proc/cpuinfo").unwrap_or_default(),
-                    ),
-                    offline: stat.offline,
-                },
-                memory: memory_from(meminfo),
-                load_avg,
-                uptime: Metric::available(uptime, Unit::Seconds),
-                threads: match parse_proc_loadavg_entities(&loadavg_text) {
-                    Some((_, total)) => Metric::available(total as f64, Unit::Count),
-                    None => Metric::unavailable(Unit::Count),
-                },
-                kernel_threads: Metric::available(kernel_threads as f64, Unit::Count),
-                processes,
-                disks,
-                net,
-                sensors: Sensors {
-                    temps,
-                    fans,
-                    battery,
-                    // No unprivileged GPU/system power source is wired up on
-                    // Linux yet; hwmon power inputs are future work.
-                    gpu_watts: Metric::unavailable(Unit::Watts),
-                    system_watts: Metric::unavailable(Unit::Watts),
-                },
-                pressure,
-                apple_silicon: AppleSilicon::default(),
-                gpus: crate::linux_gpu::collect(),
-            })
-        }
-    }
-
-    /// Reads and parses the three `/proc/pressure` files; `None` when
-    /// any of them is missing or unparseable.
-    fn read_pressure() -> Option<Pressure> {
-        let cpu = parse_pressure(&fs::read_to_string("/proc/pressure/cpu").ok()?)?;
-        let memory = parse_pressure(&fs::read_to_string("/proc/pressure/memory").ok()?)?;
-        let io = parse_pressure(&fs::read_to_string("/proc/pressure/io").ok()?)?;
-        Some(Pressure { cpu, memory, io })
-    }
-
-    /// Sorted file names of one directory, empty when it is absent.
-    fn read_dir_names(path: &Path) -> Vec<String> {
-        let Ok(entries) = fs::read_dir(path) else {
-            return Vec::new();
-        };
-        let mut names: Vec<String> = entries
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
-    /// Sorted `(file name, contents)` pairs of one directory's files,
-    /// skipping subdirectories and unreadable files.
-    /// The `(name, contents)` pairs of the files in `path` that `wanted`
-    /// accepts by name. Only those are opened: some hwmon drivers run a
-    /// bus transaction on every read, and a directory holds many
-    /// attributes the parsers never look at (audit M9).
-    fn read_pairs(path: &Path, wanted: fn(&str) -> bool) -> Vec<(String, String)> {
-        let Ok(entries) = fs::read_dir(path) else {
-            return Vec::new();
-        };
-        let mut pairs = Vec::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !wanted(&name) || entry.path().is_dir() {
-                continue;
-            }
-            if let Ok(text) = fs::read_to_string(entry.path()) {
-                pairs.push((name, text));
-            }
-        }
-        pairs.sort();
-        pairs
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::*;
-        use std::os::unix::ffi::OsStrExt;
-
-        /// A fake `/proc` with the given files, `(relative path, bytes)`.
-        fn fake_proc(name: &str, files: &[(&str, &[u8])]) -> std::path::PathBuf {
-            let root =
-                std::env::temp_dir().join(format!("ztop-fake-proc-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&root);
-            for (path, bytes) in files {
-                let path = root.join(std::ffi::OsStr::from_bytes(path.as_bytes()));
-                fs::create_dir_all(path.parent().expect("parent")).expect("dir");
-                fs::write(&path, bytes).expect("write");
-            }
-            root
-        }
-
-        /// `stat` with the given command bytes, flags and CPU jiffies.
-        fn stat_line(pid: u32, comm: &[u8], flags: u64, utime: u64, stime: u64) -> Vec<u8> {
-            let mut line = format!("{pid} (").into_bytes();
-            line.extend_from_slice(comm);
-            line.extend_from_slice(
-                format!(
-                    ") R 1 {pid} {pid} 0 -1 {flags} 0 0 0 0 {utime} {stime} 0 0 20 0 1 0 100 \
-                     4096000 125 18446744073709551615 1 1 0 0 0 0 0 0 0 0 0 0 17 3 0 0 0 0 0\n"
-                )
-                .as_bytes(),
-            );
-            line
-        }
-
-        fn status_text(name: &[u8], uid: u32) -> Vec<u8> {
-            let mut text = b"Name:\t".to_vec();
-            text.extend_from_slice(name);
-            text.extend_from_slice(
-                format!(
-                    "\nState:\tR (running)\nPPid:\t1\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n\
-                     VmSize:\t    1000 kB\nVmRSS:\t     500 kB\nThreads:\t2\n"
-                )
-                .as_bytes(),
-            );
-            text
-        }
-
-        fn scan(collector: &mut LinuxCollector, root: &Path) -> Vec<Process> {
-            collector
-                .scan_processes(root, Instant::now(), 1 << 30, Some(1_000_000))
-                .expect("scan")
-                .rows
-        }
-
-        /// Regression (audit F-04): `stat`, `status` and `comm` were read
-        /// as UTF-8, and all three carry the process name, so a name of
-        /// invalid bytes failed every read: the process showed as
-        /// `pid-N`, user `?`, state `?`, no CPU, no memory, no parent.
-        #[test]
-        fn a_name_with_invalid_utf8_keeps_its_owner_state_and_usage() {
-            let name: &[u8] = b"\xff\xfehid";
-            let root = fake_proc(
-                "utf8",
-                &[
-                    ("4242/stat", &stat_line(4242, name, 0x0040_0100, 150, 50)),
-                    ("4242/status", &status_text(name, 4_000_000)),
-                    ("4242/comm", &[name, b"\n"].concat()),
-                    ("4242/cmdline", b"./\xff\xfehid\0--quiet\0"),
-                ],
-            );
-            let rows = scan(&mut LinuxCollector::default(), &root);
-            let _ = fs::remove_dir_all(&root);
-            let row = rows.iter().find(|row| row.pid == 4242).expect("listed");
-            assert!(row.name.ends_with("hid"), "{}", row.name);
-            assert_eq!(row.state, "R");
-            // A uid no password entry names stays a number.
-            assert_eq!(row.user, "4000000");
-            assert_eq!(row.parent, Some(1));
-            assert_eq!(row.resident_bytes, 500 * 1024);
-            assert_eq!(row.total_time_ns, Some(200 * 10_000_000));
-            assert_eq!(
-                row.command.as_deref(),
-                Some("./\u{fffd}\u{fffd}hid --quiet")
-            );
-        }
-
-        /// Regression (audit F-25): a process that exited during the
-        /// scan, its directory listed but nothing in it readable, left a
-        /// ghost row in the live list.
-        #[test]
-        fn a_process_that_exits_mid_scan_leaves_no_row() {
-            let root = fake_proc(
-                "ghost",
-                &[
-                    ("4300/stat", &stat_line(4300, b"alive", 0, 1, 1)),
-                    ("4300/status", &status_text(b"alive", 0)),
-                    ("4301/.gone", b""),
-                ],
-            );
-            let rows = scan(&mut LinuxCollector::default(), &root);
-            let _ = fs::remove_dir_all(&root);
-            assert_eq!(rows.iter().map(|row| row.pid).collect::<Vec<_>>(), [4300]);
-        }
-
-        /// Thread rows are read only while they are wanted (audit F-03,
-        /// F-28).
-        #[test]
-        fn thread_rows_are_read_only_while_wanted() {
-            let root = fake_proc(
-                "threads",
-                &[
-                    ("4400/stat", &stat_line(4400, b"app", 0, 1, 1)),
-                    ("4400/status", &status_text(b"app", 0)),
-                    ("4400/task/4400/stat", &stat_line(4400, b"app", 0, 1, 1)),
-                    ("4400/task/4401/stat", &stat_line(4401, b"worker", 0, 1, 1)),
-                    ("4400/task/4401/status", &status_text(b"worker", 0)),
-                ],
-            );
-            let mut collector = LinuxCollector::default();
-            let with = scan(&mut collector, &root);
-            collector.want_threads(false);
-            let without = scan(&mut collector, &root);
-            let _ = fs::remove_dir_all(&root);
-            assert_eq!(with.len(), 2);
-            assert!(with.iter().any(|row| row.pid == 4401 && row.is_thread));
-            assert_eq!(
-                without.iter().map(|row| row.pid).collect::<Vec<_>>(),
-                [4400]
-            );
-        }
-
-        /// The kernel names its own threads by a flag, so pid 1 and a
-        /// container's first process (parent 0) are not counted as
-        /// kernel threads (audit F-24).
-        #[test]
-        fn kernel_threads_are_found_by_their_flag() {
-            let root = fake_proc(
-                "kthreads",
-                &[
-                    ("1/stat", &stat_line(1, b"init", 0x0040_0100, 1, 1)),
-                    ("1/status", &status_text(b"init", 0)),
-                    ("2/stat", &stat_line(2, b"kthreadd", 0x0020_8040, 0, 0)),
-                    ("2/status", &status_text(b"kthreadd", 0)),
-                    ("9/stat", &stat_line(9, b"kworker/0:1", 0x0420_8060, 0, 0)),
-                    ("9/status", &status_text(b"kworker/0:1", 0)),
-                ],
-            );
-            let mut collector = LinuxCollector::default();
-            let scanned = collector
-                .scan_processes(&root, Instant::now(), 1 << 30, None)
-                .expect("scan");
-            let _ = fs::remove_dir_all(&root);
-            let kernel: Vec<u32> = scanned
-                .rows
-                .iter()
-                .filter(|row| row.kernel_thread)
-                .map(|row| row.pid)
-                .collect();
-            assert_eq!(kernel, [2, 9]);
-            assert_eq!(scanned.kernel_threads, 2);
-        }
-
-        /// While nobody reads the list the agent asks for it every few
-        /// seconds; in between, the last scan stands in (audit F-28).
-        #[test]
-        fn a_young_scan_stands_in_only_when_allowed() {
-            let root = fake_proc("fresh", &[("4500/status", &status_text(b"app", 0))]);
-            let mut collector = LinuxCollector::default();
-            let scanned = scan(&mut collector, &root);
-            let _ = fs::remove_dir_all(&root);
-            assert_eq!(scanned.len(), 1);
-            collector.scan = Some(Scan {
-                at: Instant::now(),
-                threads: true,
-                rows: scanned,
-                kernel_threads: 0,
-                pids: HashMap::new(),
-                ios: HashMap::new(),
-            });
-            let now = Instant::now();
-            assert!(
-                !collector.scan_is_fresh(now),
-                "every sample scans by default"
-            );
-            collector.want_processes_every(Duration::from_secs(5));
-            assert!(collector.scan_is_fresh(now));
-            assert!(!collector.scan_is_fresh(now + Duration::from_secs(6)));
-            collector.want_threads(false);
-            assert!(
-                !collector.scan_is_fresh(now),
-                "a scan with thread rows does not stand in for one without"
-            );
-        }
-
-        /// The user column names the user (audit F-27).
-        #[test]
-        fn users_are_named() {
-            assert_eq!(user_name(0), "root");
-            assert_eq!(user_name(4_000_000), "4000000");
-        }
-    }
-}
+pub use replay::sample_from_fixture;
 
 #[cfg(test)]
 mod tests {
@@ -2258,7 +1269,7 @@ mod tests {
         // Core 1 comes online between samples; core 2 goes offline.
         let previous = vec![online, CpuTimes::default(), online];
         let current = vec![later, later, CpuTimes::default()];
-        let (busy, states) = live_core_percents(&current, &[2], &previous, &[1], 1.0);
+        let (busy, states) = core_rates(&current, &[2], &previous, &[1], 1.0);
         assert_eq!(busy.len(), 3);
         assert!(busy[0] > 0.0);
         assert_eq!(busy[1], 0.0);
@@ -2629,6 +1640,7 @@ mod tests {
         }
         for name in [
             "capacity",
+            "scope",
             "status",
             "power_now",
             "current_now",
@@ -2670,6 +1682,49 @@ mod tests {
             fans[0].rpm,
             Metric::available(1200.0, Unit::RevolutionsPerMinute)
         );
+    }
+
+    /// Regression: labels were looked up by a sensor's place in a list
+    /// sorted as text, so a gap in the numbers, or a tenth sensor, gave a
+    /// reading the label of another.
+    #[test]
+    fn hwmon_labels_follow_the_sensor_number() {
+        let label = |number: u32| {
+            (
+                format!("temp{number}_label"),
+                format!("Core {}\n", number - 2),
+            )
+        };
+        let input = |number: u32| (format!("temp{number}_input"), format!("{number}000\n"));
+        let mut files = vec![("name".to_string(), "coretemp\n".to_string())];
+        // No temp1 and no temp4, and past nine.
+        for number in [2, 3, 5, 6, 7, 8, 9, 10, 11] {
+            files.extend([input(number), label(number)]);
+        }
+        files.sort();
+        let (temps, _) = parse_hwmon("hwmon0", &files);
+        let read: Vec<(String, f64)> = temps
+            .into_iter()
+            .map(|sensor| (sensor.label, sensor.celsius.value))
+            .collect();
+        let expected: Vec<(String, f64)> = [2, 3, 5, 6, 7, 8, 9, 10, 11]
+            .map(|number| (format!("Core {}", number - 2), f64::from(number)))
+            .to_vec();
+        assert_eq!(read, expected);
+    }
+
+    /// Regression: a wireless mouse's battery showed as the battery of a
+    /// desktop that has none.
+    #[test]
+    fn a_peripherals_battery_is_not_the_hosts() {
+        let supply = |scope: &str| {
+            parse_power_supply(&[
+                ("capacity".to_string(), "55\n".to_string()),
+                ("scope".to_string(), format!("{scope}\n")),
+            ])
+        };
+        assert!(supply("Device").is_none());
+        assert!(supply("System").is_some());
     }
 
     #[test]
@@ -2715,31 +1770,6 @@ mod tests {
         assert_eq!(battery_state("Discharging\n"), BatteryState::Discharging);
         assert_eq!(battery_state("Full\n"), BatteryState::Full);
         assert_eq!(battery_state("Unknown\n"), BatteryState::Unknown);
-    }
-
-    #[test]
-    fn pid_entry_names_split_into_pid_and_kind() {
-        assert_eq!(split_pid_entry("proc-1-stat"), Some((1, "stat", None)));
-        assert_eq!(
-            split_pid_entry("proc-42-cmdline"),
-            Some((42, "cmdline", None))
-        );
-        assert_eq!(split_pid_entry("proc-7-io"), Some((7, "io", None)));
-        assert_eq!(split_pid_entry("proc-stat"), None);
-        assert_eq!(split_pid_entry("proc-sys-kernel-osrelease"), None);
-        assert_eq!(split_pid_entry("proc-1-mounts"), None);
-        assert_eq!(split_pid_entry("proc--stat"), None);
-        // Task entries carry the thread group and key by tid.
-        assert_eq!(
-            split_pid_entry("proc-300-task-301-stat"),
-            Some((301, "stat", Some(300)))
-        );
-        assert_eq!(
-            split_pid_entry("proc-300-task-301-comm"),
-            Some((301, "comm", Some(300)))
-        );
-        assert_eq!(split_pid_entry("proc-300-task-301-io"), None);
-        assert_eq!(split_pid_entry("proc-300-task-x-stat"), None);
     }
 
     #[test]

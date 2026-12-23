@@ -7,9 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `/v1/history` on the agent and the hub takes `points=N`, the most samples to send, spread evenly over the window (decision 0088).
+
 ### Changed
 
+- The live Linux collector and `ztop replay` build a sample with the same code (decision 0086), so a replay now shows the shared memory, containers, temperatures, fans, and battery that `ztop capture` recorded.
 - The Homebrew formula builds v0.2.1.
+
+### Fixed
+
+- Temperature labels on Linux follow the sensor's own number. A chip with a gap in its numbering, or with ten or more sensors, showed readings under another sensor's label.
+- The battery of a wireless mouse or keyboard no longer shows as the battery of a Linux desktop that has none.
+- `ztop capture` no longer fails on a Linux laptop whose USB-C power supply has a colon in its name, and it records processes whose name or arguments are not UTF-8.
+- The history of a host with many cores could be larger than any client reads, so its charts stayed empty. A history answer now holds at most 24 MiB, and samples are left out evenly to keep to it (decision 0088).
+- An agent or hub that answers on its port can be paired. It took connections before its certificate and the socket for `ztop pair` were there, so a script that waited for the port could fail to pair.
+- "All cores" in the CPU affinity picker pinned a process to the first 64 cores of a host that has more.
+
+### Security
+
+- The agent and the hub no longer answer requests that a web page makes. Without `--tls`, they answer only requests addressed to `localhost` or a loopback address (decision 0087). Before this, a page open in a browser on the same machine could read the samples of an agent running without `--tls`, process list included.
 
 ## [0.2.1] - 2026-12-22
 

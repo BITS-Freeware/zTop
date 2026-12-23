@@ -598,10 +598,16 @@ fn host_file(dir: &Path, host: &str) -> PathBuf {
 }
 
 /// The largest response the client reads, headers included. The biggest
-/// real answer is a full hour of history (decision 0062 keeps process
-/// lists out of it), well under this; anything larger is a broken or
-/// hostile server, and reading on would only grow memory without bound.
+/// real answer is a history, which a server keeps within
+/// [`MAX_HISTORY_BYTES`]; anything larger is a broken or hostile server,
+/// and reading on would only grow memory without bound.
 pub const MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// The most a `/v1/history` answer holds. An hour of a host with many
+/// cores would be hundreds of megabytes, so an agent or hub leaves out
+/// samples, evenly over the window, until the rest fit (decision 0088).
+pub const MAX_HISTORY_BYTES: usize = 24 * 1024 * 1024;
+const _: () = assert!(MAX_HISTORY_BYTES < MAX_RESPONSE_BYTES);
 
 /// A socket with one overall deadline. Each read and write gets only the
 /// time left until the deadline, so a server that drips one byte per

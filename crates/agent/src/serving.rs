@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::{Request, State};
-use axum::http::StatusCode;
+use axum::http::header::{HOST, ORIGIN};
+use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Router};
@@ -134,6 +135,58 @@ impl Incoming for tokio::net::TcpListener {
                 .map(|(stream, address)| (stream, Some(address.ip()))),
         )
     }
+}
+
+/// Refuse a request that a web page made (decision 0087). No zTop client
+/// runs in a browser, so a request whose `Origin` is not the server
+/// itself is another site's page. A server that asks for no token, which
+/// only listens on loopback, also refuses a `Host` that is not a loopback
+/// name or address: that is what a page sends once its own name has been
+/// pointed at this machine. `None` lets the request through; a request
+/// with neither header did not come from a browser.
+pub fn refuse_web_page(headers: &HeaderMap, asks_for_token: bool) -> Option<Response> {
+    let host = headers.get(HOST).and_then(|host| host.to_str().ok());
+    let own_origin = headers.get_all(ORIGIN).iter().all(|origin| {
+        let authority = origin
+            .to_str()
+            .ok()
+            .and_then(|origin| origin.split_once("://"))
+            .map(|(_, authority)| authority);
+        authority
+            .zip(host)
+            .is_some_and(|(authority, host)| authority.eq_ignore_ascii_case(host))
+    });
+    if !own_origin {
+        return Some((StatusCode::FORBIDDEN, "zTop does not answer web pages").into_response());
+    }
+    let addressed_here = asks_for_token
+        || headers
+            .get_all(HOST)
+            .iter()
+            .all(|host| host.to_str().is_ok_and(names_loopback));
+    if !addressed_here {
+        return Some(
+            (
+                StatusCode::MISDIRECTED_REQUEST,
+                "without --tls this server answers only requests for 127.0.0.1, [::1] or localhost",
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
+/// Whether `authority`, a `Host` header's `name[:port]`, is this
+/// machine's loopback: `localhost`, or a loopback address.
+fn names_loopback(authority: &str) -> bool {
+    let name = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.to_canonical().is_loopback())
 }
 
 /// The address one peer is counted as: an IPv4 address as it is (an
@@ -471,6 +524,91 @@ mod tests {
     use axum::routing::{get, post};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
     use tokio::sync::mpsc;
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for (name, value) in pairs {
+            headers.append(
+                name.parse::<axum::http::HeaderName>().expect("a name"),
+                value.parse().expect("a value"),
+            );
+        }
+        headers
+    }
+
+    fn refusal(pairs: &[(&str, &str)], asks_for_token: bool) -> Option<StatusCode> {
+        refuse_web_page(&headers(pairs), asks_for_token).map(|response| response.status())
+    }
+
+    #[test]
+    fn clients_are_answered_and_web_pages_are_not() {
+        for host in [
+            "127.0.0.1:7100",
+            "127.8.9.10",
+            "localhost:7100",
+            "LOCALHOST",
+            "[::1]:7100",
+            "[::ffff:127.0.0.1]:7100",
+        ] {
+            assert_eq!(refusal(&[("host", host)], false), None, "{host}");
+            let origin = format!("http://{host}");
+            assert_eq!(
+                refusal(&[("host", host), ("origin", &origin)], false),
+                None,
+                "a client library may name the server as its own origin"
+            );
+        }
+        // Not HTTP/1.1 and not a browser: nothing to judge by.
+        assert_eq!(refusal(&[], false), None);
+
+        // Another site's page, a sandboxed page, and a page served from
+        // another port of this machine.
+        for origin in [
+            "https://example.com",
+            "null",
+            "http://127.0.0.1:3000",
+            "http://localhost:7100",
+        ] {
+            for asks_for_token in [false, true] {
+                assert_eq!(
+                    refusal(
+                        &[("host", "127.0.0.1:7100"), ("origin", origin)],
+                        asks_for_token
+                    ),
+                    Some(StatusCode::FORBIDDEN),
+                    "{origin}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_server_without_tokens_answers_only_loopback_names() {
+        for host in [
+            "example.com:7100",
+            "localhost.example.com",
+            "127.0.0.1.example.com:7100",
+            "0.0.0.0:7100",
+            "192.0.2.1:7100",
+            "[2001:db8::1]:7100",
+            "",
+        ] {
+            let origin = format!("http://{host}");
+            let expected = Some(StatusCode::MISDIRECTED_REQUEST);
+            assert_eq!(refusal(&[("host", host)], false), expected, "{host}");
+            assert_eq!(
+                refusal(&[("host", host), ("origin", &origin)], false),
+                expected,
+                "{host}"
+            );
+            // With tokens, a client may use any name that reaches it.
+            assert_eq!(refusal(&[("host", host)], true), None, "{host}");
+        }
+        assert_eq!(
+            refusal(&[("host", "localhost"), ("host", "example.com")], false),
+            Some(StatusCode::MISDIRECTED_REQUEST)
+        );
+    }
 
     type Accepted = io::Result<(DuplexStream, Option<IpAddr>)>;
 

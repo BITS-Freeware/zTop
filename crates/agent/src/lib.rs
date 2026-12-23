@@ -18,6 +18,7 @@ pub mod pair_socket;
 pub mod tls;
 // The accept loop the agent and the hub serve through (decision 0064).
 pub mod serving;
+pub mod startup;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,6 +35,7 @@ use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use ztop_core::model::{Process, Sample};
 
+pub use history::spacing_ms;
 use history::{Answer, History, Window};
 
 /// The protocol version served under `/v1`. Grows when a change breaks
@@ -195,10 +197,12 @@ impl AgentState {
     }
 }
 
-/// The `seconds` query parameter of `/v1/history`.
-#[derive(Debug, serde::Deserialize)]
+/// The query parameters of `/v1/history`: how far back, and the most
+/// samples the client has a use for.
+#[derive(Debug, Default, serde::Deserialize)]
 struct HistoryQuery {
     seconds: Option<u64>,
+    points: Option<usize>,
 }
 
 /// The `threads` query parameter of the routes that carry a process
@@ -254,12 +258,16 @@ pub fn router(state: Arc<AgentState>) -> Router {
 
 /// The auth gate: when the agent is enforced (`enforce_auth`), every
 /// `/v1` route except `/healthz` and `/v1/pair` needs a bearer token
-/// the auth knows. Plain loopback serving runs unauthenticated.
+/// the auth knows. Plain loopback serving runs unauthenticated. Either
+/// way, a web page's request goes no further.
 async fn enforce_auth(
     State(state): State<Arc<AgentState>>,
     request: Request,
     next: Next,
 ) -> Response {
+    if let Some(refusal) = serving::refuse_web_page(request.headers(), state.enforce_auth) {
+        return refusal;
+    }
     if !state.enforce_auth {
         return next.run(request).await;
     }
@@ -425,7 +433,25 @@ pub async fn serve(
         processes_wanted_ms: AtomicU64::new(0),
     });
     spawn_sampler(state.clone(), DEFAULT_INTERVAL);
-    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+    let issue = pair_on_request.then(|| {
+        let held = state.clone();
+        pair_socket::issuer(
+            move |rights| pair_socket::start_on(&held.auth, rights),
+            allow_control,
+            allow_manage,
+        )
+    });
+    let (listener, config) = startup::Startup {
+        server: "ztop-agent",
+        pair_command: "ztop pair",
+        bind,
+        port,
+        dir: ztop_core::paths::state_dir(),
+        tls,
+        banner: None,
+        issue,
+    }
+    .open()?;
     // The advertisement lasts as long as the daemon handle: dropping it
     // unregisters, so keep it in scope for the whole serve.
     let _mdns = if tls && should_advertise {
@@ -433,52 +459,7 @@ pub async fn serve(
     } else {
         None
     };
-    if tls {
-        let dir = ztop_core::paths::state_dir().ok_or_else(|| {
-            std::io::Error::other("no home directory: TLS material cannot persist")
-        })?;
-        let material = tls::load_or_create(&dir)?;
-        println!("TLS fingerprint: {}", material.fingerprint);
-        if pair_on_request {
-            open_pair_socket(
-                &state,
-                Some(material.fingerprint.clone()),
-                allow_control,
-                allow_manage,
-            );
-        }
-        return tls::serve_on_tls(state, listener, material.config).await;
-    }
-    if pair_on_request {
-        open_pair_socket(&state, None, allow_control, allow_manage);
-    }
-    serve_on(state, listener).await
-}
-
-/// Answer `ztop pair` on the state directory's socket, saying why not
-/// when it cannot.
-fn open_pair_socket(
-    state: &Arc<AgentState>,
-    fingerprint: Option<String>,
-    allow_control: bool,
-    allow_manage: bool,
-) {
-    let Some(dir) = ztop_core::paths::state_dir() else {
-        return;
-    };
-    let held = state.clone();
-    let issue = pair_socket::issuer(
-        move |rights| pair_socket::start_on(&held.auth, rights),
-        allow_control,
-        allow_manage,
-    );
-    match pair_socket::listen(&dir, issue, fingerprint) {
-        Ok(true) => {}
-        Ok(false) => eprintln!(
-            "ztop-agent: another agent answers `ztop pair` for this user; this one does not"
-        ),
-        Err(error) => eprintln!("ztop-agent: `ztop pair` is unavailable: {error}"),
-    }
+    serving::serve(listener, config, router(state)).await
 }
 
 /// Serve the router over an already-bound listener: the seam the
@@ -914,7 +895,9 @@ struct ProcessesBody<'a> {
 
 /// `GET /v1/history?seconds=N`: samples from the last `N` seconds,
 /// oldest first, at most [`MAX_HISTORY_SECONDS`]; no parameter means
-/// that maximum. The answer echoes the window it used. While
+/// that maximum. The answer echoes the window it used. `points=M` asks
+/// for at most `M` samples, spread evenly, and a window too large for a
+/// client to read is thinned the same way (decision 0088). While
 /// [`HISTORY_READERS`] answers are being built or sent, another
 /// request gets 429 instead of queueing more copies of the ring (audit
 /// M2, F-01).
@@ -931,9 +914,10 @@ async fn history(State(state): State<Arc<AgentState>>, query: Query<HistoryQuery
         )
             .into_response();
     };
+    let window = state.since(seconds).thinned(seconds, query.points);
     (
         [(axum::http::header::CONTENT_TYPE, "application/json")],
-        axum::body::Body::new(Answer::new(seconds, state.since(seconds), slot)),
+        axum::body::Body::new(Answer::new(seconds, window, slot)),
     )
         .into_response()
 }
@@ -1439,6 +1423,33 @@ mod tests {
         headers
     }
 
+    /// One request may name only so many pids, and nothing is sent when
+    /// it names more.
+    #[tokio::test]
+    async fn control_refuses_a_request_with_too_many_pids() {
+        let state = Arc::new(AgentState {
+            enforce_auth: true,
+            allow_control: true,
+            ..AgentState::default()
+        });
+        let token = control_token(&state, vec!["read".into(), "control".into()]);
+        for (count, expected) in [
+            (CONTROL_PID_LIMIT, StatusCode::OK),
+            (CONTROL_PID_LIMIT + 1, StatusCode::BAD_REQUEST),
+        ] {
+            let response = control(
+                State(state.clone()),
+                bearer(&token),
+                Json(ControlBody {
+                    pids: vec![0; count],
+                    action: ztop_core::control::Control::Signal(0),
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), expected, "{count} pids");
+        }
+    }
+
     /// The response body as text.
     async fn body_text(response: axum::response::Response) -> String {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
@@ -1578,7 +1589,10 @@ mod tests {
         // means the whole ring.
         let window = history(
             State(state.clone()),
-            Query(HistoryQuery { seconds: Some(5) }),
+            Query(HistoryQuery {
+                seconds: Some(5),
+                points: None,
+            }),
         )
         .await
         .into_response();
@@ -1590,7 +1604,7 @@ mod tests {
         assert_eq!(value["samples"].as_array().map(Vec::len), Some(1));
         assert_eq!(value["samples"][0]["timestamp_ms"], now - 2_000);
 
-        let all = history(State(state), Query(HistoryQuery { seconds: None }))
+        let all = history(State(state), Query(HistoryQuery::default()))
             .await
             .into_response();
         let bytes = axum::body::to_bytes(all.into_body(), usize::MAX)
@@ -1611,6 +1625,7 @@ mod tests {
             State(state.clone()),
             Query(HistoryQuery {
                 seconds: Some(u64::MAX),
+                points: None,
             }),
         )
         .await;
@@ -1625,10 +1640,10 @@ mod tests {
         let held: Vec<_> = (0..HISTORY_READERS)
             .map(|_| state.history_readers.try_acquire().expect("a free slot"))
             .collect();
-        let busy = history(State(state.clone()), Query(HistoryQuery { seconds: None })).await;
+        let busy = history(State(state.clone()), Query(HistoryQuery::default())).await;
         assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
         drop(held);
-        let freed = history(State(state), Query(HistoryQuery { seconds: None })).await;
+        let freed = history(State(state), Query(HistoryQuery::default())).await;
         assert_eq!(freed.status(), StatusCode::OK);
     }
 
@@ -1642,16 +1657,16 @@ mod tests {
         state.push(a_sample());
         let mut unread = Vec::new();
         for _ in 0..HISTORY_READERS {
-            let answer = history(State(state.clone()), Query(HistoryQuery { seconds: None })).await;
+            let answer = history(State(state.clone()), Query(HistoryQuery::default())).await;
             assert_eq!(answer.status(), StatusCode::OK);
             unread.push(answer);
         }
-        let busy = history(State(state.clone()), Query(HistoryQuery { seconds: None })).await;
+        let busy = history(State(state.clone()), Query(HistoryQuery::default())).await;
         assert_eq!(busy.status(), StatusCode::TOO_MANY_REQUESTS);
         let first = unread.remove(0);
         let text = body_text(first).await;
         assert!(text.contains("\"samples\""), "{text}");
-        let after = history(State(state), Query(HistoryQuery { seconds: None })).await;
+        let after = history(State(state), Query(HistoryQuery::default())).await;
         assert_eq!(
             after.status(),
             StatusCode::OK,
@@ -1880,7 +1895,7 @@ mod tests {
     ) -> (u16, String) {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(address).expect("connect");
-        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: test\r\n");
+        let mut request = format!("{method} {path} HTTP/1.1\r\nHost: {address}\r\n");
         if let Some(token) = bearer {
             request.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
@@ -1907,6 +1922,52 @@ mod tests {
             .map(|(_, body)| body.to_string())
             .unwrap_or_default();
         (status, body)
+    }
+
+    /// Regression: a web page could open the live stream of an agent on
+    /// plain loopback, because browsers let any page open a WebSocket to
+    /// any address, and could read every other route once its own name
+    /// pointed at 127.0.0.1 (decision 0087).
+    #[tokio::test]
+    async fn a_web_page_cannot_read_a_loopback_agent() {
+        let state = Arc::new(AgentState::default());
+        state.push(a_sample());
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move { super::serve_on(state, listener).await });
+
+        let status = |path: &'static str, headers: String| {
+            tokio::task::spawn_blocking(move || {
+                use std::io::{Read, Write};
+                let mut stream = std::net::TcpStream::connect(address).expect("connect");
+                let request = format!("GET {path} HTTP/1.1\r\n{headers}\r\n");
+                stream.write_all(request.as_bytes()).expect("write");
+                let mut line = [0u8; 12];
+                stream.read_exact(&mut line).expect("a status line");
+                String::from_utf8_lossy(&line[9..]).into_owned()
+            })
+        };
+        let upgrade = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                       Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n";
+        let here = format!("Host: {address}\r\n");
+        let page = "Origin: https://example.com\r\n";
+        for (path, headers, expected) in [
+            ("/v1/stream", format!("{here}{upgrade}"), "101"),
+            ("/v1/stream", format!("{here}{upgrade}{page}"), "403"),
+            ("/v1/processes", here.clone(), "200"),
+            ("/v1/processes", format!("{here}{page}"), "403"),
+            (
+                "/v1/processes",
+                format!("Host: example.com:{}\r\n", address.port()),
+                "421",
+            ),
+        ] {
+            let got = status(path, headers.clone()).await.expect("join");
+            assert_eq!(got, expected, "{path} with {headers}");
+        }
+        server.abort();
     }
 
     /// An enforced agent over a real socket: unauthenticated reads are

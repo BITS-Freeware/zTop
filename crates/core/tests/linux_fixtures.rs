@@ -156,12 +156,61 @@ fn both_fixtures_build_a_full_sample() {
         // A single capture has no interval to measure over.
         assert_eq!(sample.cpu.busy_percent, vec![0.0; 4], "{name}");
         assert_eq!(sample.processes.len(), 12, "{name}");
-        assert!(
-            sample.sensors.temps.is_empty(),
-            "{name}: recorded runners have no hwmon"
-        );
-        assert!(sample.sensors.fans.is_empty(), "{name}");
-        assert!(sample.sensors.battery.is_none(), "{name}");
+        assert!(sample.sensors.fans.is_empty(), "{name}: none recorded");
+        assert!(sample.sensors.battery.is_none(), "{name}: none recorded");
+    }
+}
+
+/// Every recorded hwmon temperature is a sensor, in degrees, under its
+/// recorded label. Regression: a replay read no sensors, and this suite
+/// said the runners had none.
+#[test]
+fn temperatures_come_from_the_recorded_hwmon_files() {
+    let mut recorded = 0;
+    for name in ARCHES {
+        let dir = fixture_dir(name);
+        let sample = sample_from_fixture(&dir).unwrap();
+        let mut expected = Vec::new();
+        for entry in std::fs::read_dir(dir.join("data")).unwrap() {
+            let file = entry.unwrap().file_name().into_string().unwrap();
+            if let Some(input) = file.strip_suffix("_input")
+                && input.starts_with("sys-class-hwmon-")
+                && input.contains("-temp")
+            {
+                let millidegrees: f64 = data(&dir, &file).trim().parse().unwrap();
+                let label = data(&dir, &format!("{input}_label"));
+                expected.push((label.trim().to_string(), millidegrees / 1000.0));
+            }
+        }
+        recorded += expected.len();
+        let read: Vec<(String, f64)> = sample
+            .sensors
+            .temps
+            .iter()
+            .map(|sensor| (sensor.label.clone(), sensor.celsius.value))
+            .collect();
+        assert_eq!(read, expected, "{name}");
+    }
+    assert!(recorded > 0, "one of the recorded runners has a sensor");
+}
+
+/// Shared memory is the third field of the recorded `statm`, in 4 KiB
+/// pages. Regression: a replay did not know the file.
+#[test]
+fn shared_memory_comes_from_the_recorded_statm_files() {
+    for name in ARCHES {
+        let dir = fixture_dir(name);
+        let sample = sample_from_fixture(&dir).unwrap();
+        for process in &sample.processes {
+            let statm = data(&dir, &format!("proc-{}-statm", process.pid));
+            let pages: u64 = statm.split_whitespace().nth(2).unwrap().parse().unwrap();
+            assert_eq!(
+                process.shared_bytes,
+                Some(pages * 4096),
+                "{name}: pid {}",
+                process.pid
+            );
+        }
     }
 }
 
