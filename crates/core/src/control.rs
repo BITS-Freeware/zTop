@@ -187,9 +187,10 @@ pub fn io_priority_options() -> &'static [(&'static str, u32)] {
 /// The CPU affinity picker rows for a host with `cores` cores: one row
 /// for every core and one for all of them together. The mask is a
 /// `u64`, so cores past 63 cannot be addressed individually; the
-/// all-cores row is the full mask.
+/// all-cores row is then `u64::MAX`, which means every core the host has.
 pub fn affinity_options(cores: usize) -> Vec<(String, u64)> {
-    let mut rows = Vec::with_capacity(cores + 1);
+    // `cores` may come from another machine's sample.
+    let mut rows = Vec::with_capacity(cores.min(64) + 1);
     let full = if cores >= 64 {
         u64::MAX
     } else {
@@ -289,15 +290,35 @@ fn set_io_priority(_pid: u32, _value: u32) -> Result<(), String> {
     Err("io priority is not available on this platform".to_string())
 }
 
+/// The most cores a Linux kernel can be built for on any architecture.
+#[cfg(target_os = "linux")]
+const MOST_CORES: usize = 8192;
+
+/// `mask` as the kernel takes it. A full mask means every core, past the
+/// 64 it can name: passed as it is, it would pin the process to the first
+/// 64 cores of a larger host.
+#[cfg(target_os = "linux")]
+fn kernel_mask(mask: u64) -> Vec<u64> {
+    if mask == u64::MAX {
+        vec![u64::MAX; MOST_CORES / 64]
+    } else {
+        vec![mask]
+    }
+}
+
 /// Set the CPU affinity mask (`sched_setaffinity`, Linux only): bit `i`
-/// of the mask pins the process to core `i`.
+/// of the mask pins the process to core `i`, and `u64::MAX` lets it run
+/// on every core.
 #[cfg(target_os = "linux")]
 fn set_affinity(pid: u32, mask: u64) -> Result<(), String> {
+    let words = kernel_mask(mask);
+    // SAFETY: the kernel reads `size_of_val(words)` bytes from `words`,
+    // which outlives the call.
     let rc = unsafe {
         libc::sched_setaffinity(
             pid as libc::pid_t,
-            std::mem::size_of::<u64>(),
-            &mask as *const u64 as *const libc::cpu_set_t,
+            std::mem::size_of_val(words.as_slice()),
+            words.as_ptr().cast::<libc::cpu_set_t>(),
         )
     };
     if rc == 0 {
@@ -550,6 +571,7 @@ mod tests {
             )
         };
         assert_eq!(rc, 0, "the host must report its own affinity");
+        assert_eq!(apply_one(me, Control::Affinity(u64::MAX)), Ok(()));
         assert_eq!(apply_one(me, Control::Affinity(mask)), Ok(()));
         // Best-effort 4 lowers the I/O priority of our own process, which
         // needs no privileges either.
@@ -574,6 +596,13 @@ mod tests {
         assert_eq!(rows[0].0, "All cores");
         assert_eq!(rows[0].1, 0b1111);
         assert_eq!(rows[2], ("Core 1".to_string(), 0b10));
+        // Regression: a full mask went to the kernel as 64 bits, so "All
+        // cores" pinned a process to the first 64 cores of a larger host.
+        assert_eq!(kernel_mask(affinity_options(80)[0].1), [u64::MAX; 128]);
+        assert_eq!(kernel_mask(0b1111), [0b1111]);
+        // The sample may come from another machine, so its core count
+        // must not size an allocation.
+        assert_eq!(affinity_options(usize::MAX).len(), 65);
         // Past 63 cores the mask saturates and the list stops at 64 rows.
         assert_eq!(affinity_options(80).len(), 65);
         assert_eq!(affinity_options(80)[64].1, 1 << 63);

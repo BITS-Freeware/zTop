@@ -166,8 +166,10 @@ Record this host's raw inputs as a fixture for collector tests.
 .B ztop agent \-\-port 7100
 Serve the agent protocol on the loopback interface: a versioned
 snapshot, the process list, a ring\-buffer history (an hour at the
-one\-second default) and a live WebSocket stream. Loopback only until
-TLS and pairing arrive.
+one\-second default) and a live WebSocket stream. Without
+.B \-\-tls
+it answers only requests addressed to 127.0.0.1, [::1] or localhost, and
+never a web page.
 .TP
 .B ztop agent \-\-bind 0.0.0.0 \-\-tls
 Bind any address instead of loopback; a bind wider than loopback is
