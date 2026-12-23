@@ -305,8 +305,8 @@ fn an_agent_without_tls_stays_on_loopback_and_takes_no_orders() {
     assert!(nonsense.contains("IP address"), "{nonsense}");
     let nobody = home.failure(&["pair"], "");
     assert!(nobody.contains("no running server"), "{nobody}");
-    let no_certificate = home.failure(&["fingerprint"], "");
-    assert!(no_certificate.contains("--tls once"), "{no_certificate}");
+    let never_started = home.failure(&["fingerprint"], "");
+    assert!(never_started.contains("--tls once"), "{never_started}");
 
     let agent = home.serve(&["agent"]);
     let mut remote = RemoteCollector::new(agent.target.clone());
