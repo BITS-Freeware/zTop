@@ -903,23 +903,25 @@ pub async fn serve(
     let watching = config.agents.len();
     let state = HubState::new(config, store, auth, tls);
     spawn_pollers(state.clone());
-    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+    let port_held = ztop_agent::serving::HeldPort::take(bind, port)?;
     println!("ztop-hub: watching {watching} agent(s) on {bind}:{port}");
-    if tls {
+    let material = if tls {
         let dir = ztop_core::paths::state_dir().ok_or_else(|| {
             std::io::Error::other("no home directory: TLS material cannot persist")
         })?;
         let material = ztop_agent::tls::load_or_create(&dir.join("hub"))?;
         println!("TLS fingerprint: {}", material.fingerprint);
-        if pair_on_request {
-            open_pair_socket(&state, Some(material.fingerprint.clone()), allow_manage);
-        }
-        return ztop_agent::serving::serve(listener, Some(material.config), router(state)).await;
-    }
+        Some(material)
+    } else {
+        None
+    };
     if pair_on_request {
-        open_pair_socket(&state, None, allow_manage);
+        let fingerprint = material.as_ref().map(|m| m.fingerprint.clone());
+        open_pair_socket(&state, fingerprint, allow_manage);
     }
-    ztop_agent::serving::serve(listener, None, router(state)).await
+    let listener = port_held.listen()?;
+    let config = material.map(|m| m.config);
+    ztop_agent::serving::serve(listener, config, router(state)).await
 }
 
 /// Answer `ztop pair --hub` on the hub's state directory socket. Hub

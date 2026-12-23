@@ -94,6 +94,33 @@ const MAX_ACCEPT_BACKOFF: Duration = Duration::from_secs(1);
 /// hundreds of times.
 const REFUSAL_LOG_EVERY: Duration = Duration::from_secs(60);
 
+/// An address held for a server that is still getting ready. A taken
+/// port stops the server before it writes anything, and a client is
+/// refused until [`HeldPort::listen`]: once the port answers, the
+/// certificate is in place and `ztop pair` has someone to ask.
+pub struct HeldPort(tokio::net::TcpSocket);
+
+impl HeldPort {
+    pub fn take(bind: IpAddr, port: u16) -> io::Result<Self> {
+        let socket = match bind {
+            IpAddr::V4(_) => tokio::net::TcpSocket::new_v4()?,
+            IpAddr::V6(_) => tokio::net::TcpSocket::new_v6()?,
+        };
+        // A restarted server takes its port back at once, as
+        // `TcpListener::bind` lets it. On Windows the option would let
+        // two servers share the port.
+        #[cfg(not(windows))]
+        socket.set_reuseaddr(true)?;
+        socket.bind((bind, port).into())?;
+        Ok(Self(socket))
+    }
+
+    /// Start taking connections.
+    pub fn listen(self) -> io::Result<tokio::net::TcpListener> {
+        self.0.listen(1024)
+    }
+}
+
 /// Serve `router` on `listener` under the default limits, over TLS
 /// when `tls` is given. Returns only if the listener can no longer be
 /// read at all, which a `TcpListener` never reports.
@@ -538,6 +565,33 @@ mod tests {
 
     fn refusal(pairs: &[(&str, &str)], asks_for_token: bool) -> Option<StatusCode> {
         refuse_web_page(&headers(pairs), asks_for_token).map(|response| response.status())
+    }
+
+    /// Regression: the port took connections while the server was still
+    /// writing its certificate.
+    #[tokio::test]
+    async fn a_held_port_refuses_until_the_server_is_ready() {
+        for bind in ["127.0.0.1", "::1"] {
+            let bind: IpAddr = bind.parse().expect("an address");
+            // A machine without IPv6 has no `::1` to hold.
+            let Ok(held) = HeldPort::take(bind, 0) else {
+                assert!(bind.is_ipv6());
+                continue;
+            };
+            let address = held.0.local_addr().expect("an address");
+            let early = tokio::net::TcpStream::connect(address).await;
+            assert_eq!(
+                early.expect_err("not yet").kind(),
+                io::ErrorKind::ConnectionRefused
+            );
+            let _listener = held.listen().expect("listening");
+            tokio::net::TcpStream::connect(address)
+                .await
+                .expect("an answer");
+            // A second server finds out before it has done anything.
+            let taken = HeldPort::take(bind, address.port()).map(|_| ());
+            assert_eq!(taken.expect_err("taken").kind(), io::ErrorKind::AddrInUse);
+        }
     }
 
     #[test]

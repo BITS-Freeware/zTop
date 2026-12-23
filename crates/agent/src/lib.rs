@@ -432,7 +432,22 @@ pub async fn serve(
         processes_wanted_ms: AtomicU64::new(0),
     });
     spawn_sampler(state.clone(), DEFAULT_INTERVAL);
-    let listener = tokio::net::TcpListener::bind((bind, port)).await?;
+    let port_held = serving::HeldPort::take(bind, port)?;
+    let material = if tls {
+        let dir = ztop_core::paths::state_dir().ok_or_else(|| {
+            std::io::Error::other("no home directory: TLS material cannot persist")
+        })?;
+        let material = tls::load_or_create(&dir)?;
+        println!("TLS fingerprint: {}", material.fingerprint);
+        Some(material)
+    } else {
+        None
+    };
+    if pair_on_request {
+        let fingerprint = material.as_ref().map(|m| m.fingerprint.clone());
+        open_pair_socket(&state, fingerprint, allow_control, allow_manage);
+    }
+    let listener = port_held.listen()?;
     // The advertisement lasts as long as the daemon handle: dropping it
     // unregisters, so keep it in scope for the whole serve.
     let _mdns = if tls && should_advertise {
@@ -440,26 +455,10 @@ pub async fn serve(
     } else {
         None
     };
-    if tls {
-        let dir = ztop_core::paths::state_dir().ok_or_else(|| {
-            std::io::Error::other("no home directory: TLS material cannot persist")
-        })?;
-        let material = tls::load_or_create(&dir)?;
-        println!("TLS fingerprint: {}", material.fingerprint);
-        if pair_on_request {
-            open_pair_socket(
-                &state,
-                Some(material.fingerprint.clone()),
-                allow_control,
-                allow_manage,
-            );
-        }
-        return tls::serve_on_tls(state, listener, material.config).await;
+    match material {
+        Some(material) => tls::serve_on_tls(state, listener, material.config).await,
+        None => serve_on(state, listener).await,
     }
-    if pair_on_request {
-        open_pair_socket(&state, None, allow_control, allow_manage);
-    }
-    serve_on(state, listener).await
 }
 
 /// Answer `ztop pair` on the state directory's socket, saying why not

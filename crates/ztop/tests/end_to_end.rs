@@ -106,7 +106,10 @@ impl Home {
             target: format!("127.0.0.1:{port}"),
         };
         wait_for("the server's port", || {
-            std::net::TcpStream::connect(&server.target).ok()
+            let stream = std::net::TcpStream::connect(&server.target).ok()?;
+            // Nothing listens yet when the kernel hands the connection
+            // the very port it is for: it then reached itself.
+            (stream.local_addr().ok()? != stream.peer_addr().ok()?).then_some(())
         });
         server
     }
@@ -148,7 +151,24 @@ fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
             return answer;
         }
         assert!(Instant::now() < deadline, "waited too long for {what}");
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Regression: a server took connections before it had written its
+/// certificate and opened the socket `ztop pair` asks, so a script that
+/// waited for the port and then paired could find nothing to ask.
+#[test]
+fn a_server_that_answers_its_port_can_be_paired() {
+    for _ in 0..5 {
+        let home = Home::new();
+        let _agent = home.serve(&["agent", "--tls", "--no-advertise"]);
+        home.pair(&[]);
+        let agents = home.0.join("agents.json");
+        std::fs::write(&agents, r#"{ "agents": [] }"#).expect("write");
+        let agents = agents.to_str().expect("text");
+        let _hub = home.serve(&["hub", "--tls", "--agents", agents]);
+        home.pair(&["--hub"]);
     }
 }
 
