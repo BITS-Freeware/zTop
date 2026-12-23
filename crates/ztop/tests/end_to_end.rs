@@ -7,7 +7,7 @@
 //! or writes the state of the person running it.
 #![cfg(unix)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -90,6 +90,13 @@ impl Home {
     }
 
     fn serve_logging_to(&self, arguments: &[&str], log: impl Into<Stdio>) -> Server {
+        let server = self.start(arguments, log);
+        wait_for("the server's port", || server.connect());
+        server
+    }
+
+    /// Start a server, and wait for nothing.
+    fn start(&self, arguments: &[&str], log: impl Into<Stdio>) -> Server {
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))
             .and_then(|listener| listener.local_addr())
             .expect("a free port")
@@ -101,17 +108,10 @@ impl Home {
             .stdout(log)
             .spawn()
             .expect("the server starts");
-        let server = Server {
+        Server {
             child,
             target: format!("127.0.0.1:{port}"),
-        };
-        wait_for("the server's port", || {
-            let stream = std::net::TcpStream::connect(&server.target).ok()?;
-            // Nothing listens yet when the kernel hands the connection
-            // the very port it is for: it then reached itself.
-            (stream.local_addr().ok()? != stream.peer_addr().ok()?).then_some(())
-        });
-        server
+        }
     }
 
     /// A pairing code and the server's fingerprint, from `ztop pair`.
@@ -136,6 +136,15 @@ struct Server {
     target: String,
 }
 
+impl Server {
+    fn connect(&self) -> Option<()> {
+        let stream = std::net::TcpStream::connect(&self.target).ok()?;
+        // Nothing listens yet when the kernel hands the connection the
+        // very port it is for: it then reached itself.
+        (stream.local_addr().ok()? != stream.peer_addr().ok()?).then_some(())
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -156,19 +165,44 @@ fn wait_for<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
 }
 
 /// Regression: a server took connections before it had written its
-/// certificate and opened the socket `ztop pair` asks, so a script that
-/// waited for the port and then paired could find nothing to ask.
+/// certificate and opened the socket `ztop pair` asks. A server is up
+/// when its port answers, when it prints its fingerprint, and when it
+/// gives out a code, and whichever comes first, the others work.
 #[test]
-fn a_server_that_answers_its_port_can_be_paired() {
+fn a_server_that_seems_up_is_up() {
     for _ in 0..5 {
         let home = Home::new();
-        let _agent = home.serve(&["agent", "--tls", "--no-advertise"]);
-        home.pair(&[]);
         let agents = home.0.join("agents.json");
         std::fs::write(&agents, r#"{ "agents": [] }"#).expect("write");
         let agents = agents.to_str().expect("text");
-        let _hub = home.serve(&["hub", "--tls", "--agents", agents]);
-        home.pair(&["--hub"]);
+        let agent: &[&str] = &["agent", "--tls", "--no-advertise"];
+        let hub: &[&str] = &["hub", "--tls", "--agents", agents];
+        for (server, pair) in [(agent, &[][..]), (hub, &["--hub"][..])] {
+            // The port first.
+            let running = home.serve(server);
+            home.pair(pair);
+            drop(running);
+
+            // The fingerprint first.
+            let mut running = home.start(server, Stdio::piped());
+            let log = running.child.stdout.take().expect("a log");
+            let printed = BufReader::new(log)
+                .lines()
+                .map_while(Result::ok)
+                .find(|line| line.starts_with("TLS fingerprint: "));
+            assert!(printed.is_some());
+            running.connect().expect("a server that printed its pin");
+            home.pair(pair);
+            drop(running);
+
+            // A code first.
+            let running = home.start(server, Stdio::null());
+            wait_for("a code", || {
+                let asked = home.run(&[&["pair"], pair].concat(), "");
+                asked.status.success().then_some(())
+            });
+            running.connect().expect("a server that gave out a code");
+        }
     }
 }
 

@@ -18,6 +18,7 @@ pub mod pair_socket;
 pub mod tls;
 // The accept loop the agent and the hub serve through (decision 0064).
 pub mod serving;
+pub mod startup;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -432,22 +433,25 @@ pub async fn serve(
         processes_wanted_ms: AtomicU64::new(0),
     });
     spawn_sampler(state.clone(), DEFAULT_INTERVAL);
-    let port_held = serving::HeldPort::take(bind, port)?;
-    let material = if tls {
-        let dir = ztop_core::paths::state_dir().ok_or_else(|| {
-            std::io::Error::other("no home directory: TLS material cannot persist")
-        })?;
-        let material = tls::load_or_create(&dir)?;
-        println!("TLS fingerprint: {}", material.fingerprint);
-        Some(material)
-    } else {
-        None
-    };
-    if pair_on_request {
-        let fingerprint = material.as_ref().map(|m| m.fingerprint.clone());
-        open_pair_socket(&state, fingerprint, allow_control, allow_manage);
+    let issue = pair_on_request.then(|| {
+        let held = state.clone();
+        pair_socket::issuer(
+            move |rights| pair_socket::start_on(&held.auth, rights),
+            allow_control,
+            allow_manage,
+        )
+    });
+    let (listener, config) = startup::Startup {
+        server: "ztop-agent",
+        pair_command: "ztop pair",
+        bind,
+        port,
+        dir: ztop_core::paths::state_dir(),
+        tls,
+        banner: None,
+        issue,
     }
-    let listener = port_held.listen()?;
+    .open()?;
     // The advertisement lasts as long as the daemon handle: dropping it
     // unregisters, so keep it in scope for the whole serve.
     let _mdns = if tls && should_advertise {
@@ -455,36 +459,7 @@ pub async fn serve(
     } else {
         None
     };
-    match material {
-        Some(material) => tls::serve_on_tls(state, listener, material.config).await,
-        None => serve_on(state, listener).await,
-    }
-}
-
-/// Answer `ztop pair` on the state directory's socket, saying why not
-/// when it cannot.
-fn open_pair_socket(
-    state: &Arc<AgentState>,
-    fingerprint: Option<String>,
-    allow_control: bool,
-    allow_manage: bool,
-) {
-    let Some(dir) = ztop_core::paths::state_dir() else {
-        return;
-    };
-    let held = state.clone();
-    let issue = pair_socket::issuer(
-        move |rights| pair_socket::start_on(&held.auth, rights),
-        allow_control,
-        allow_manage,
-    );
-    match pair_socket::listen(&dir, issue, fingerprint) {
-        Ok(true) => {}
-        Ok(false) => eprintln!(
-            "ztop-agent: another agent answers `ztop pair` for this user; this one does not"
-        ),
-        Err(error) => eprintln!("ztop-agent: `ztop pair` is unavailable: {error}"),
-    }
+    serving::serve(listener, config, router(state)).await
 }
 
 /// Serve the router over an already-bound listener: the seam the

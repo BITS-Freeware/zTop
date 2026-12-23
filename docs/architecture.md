@@ -154,12 +154,14 @@ has the threats and what answers each.
 ### Serving
 
 The agent and the hub share one accept loop (`crates/agent/src/serving.rs`,
-decision 0064). A server takes its port first and listens on it last, so
-once it answers it can also be paired. A connection has deadlines for its
-handshake, its request, and each write; there is a limit on connections in
-all and per peer; and a failed accept is retried. The client has limits as
-well: one deadline for a whole exchange, and a largest answer it reads
-(decision 0068).
+decision 0064). A connection has deadlines for its handshake, its request,
+and each write; there is a limit on connections in all and per peer; and a
+failed accept is retried. The client has limits as well: one deadline for a
+whole exchange, and a largest answer it reads (decision 0068).
+
+A server's port, its printed fingerprint, and `ztop pair` all say that it is
+up, and whoever waits for one goes on to use another. `startup.rs` opens
+them in an order in which none comes before the others work.
 
 ## The Terminal Monitor
 

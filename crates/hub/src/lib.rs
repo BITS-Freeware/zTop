@@ -903,46 +903,29 @@ pub async fn serve(
     let watching = config.agents.len();
     let state = HubState::new(config, store, auth, tls);
     spawn_pollers(state.clone());
-    let port_held = ztop_agent::serving::HeldPort::take(bind, port)?;
-    println!("ztop-hub: watching {watching} agent(s) on {bind}:{port}");
-    let material = if tls {
-        let dir = ztop_core::paths::state_dir().ok_or_else(|| {
-            std::io::Error::other("no home directory: TLS material cannot persist")
-        })?;
-        let material = ztop_agent::tls::load_or_create(&dir.join("hub"))?;
-        println!("TLS fingerprint: {}", material.fingerprint);
-        Some(material)
-    } else {
-        None
-    };
-    if pair_on_request {
-        let fingerprint = material.as_ref().map(|m| m.fingerprint.clone());
-        open_pair_socket(&state, fingerprint, allow_manage);
+    // Hub tokens only read: the hub has no control to grant.
+    let issue = pair_on_request.then(|| {
+        let held = state.clone();
+        ztop_agent::pair_socket::issuer(
+            move |rights| ztop_agent::pair_socket::start_on(&held.auth, rights),
+            false,
+            allow_manage,
+        )
+    });
+    let (listener, config) = ztop_agent::startup::Startup {
+        server: "ztop-hub",
+        pair_command: "ztop pair --hub",
+        bind,
+        port,
+        dir: ztop_core::paths::state_dir().map(|dir| dir.join("hub")),
+        tls,
+        banner: Some(format!(
+            "ztop-hub: watching {watching} agent(s) on {bind}:{port}"
+        )),
+        issue,
     }
-    let listener = port_held.listen()?;
-    let config = material.map(|m| m.config);
+    .open()?;
     ztop_agent::serving::serve(listener, config, router(state)).await
-}
-
-/// Answer `ztop pair --hub` on the hub's state directory socket. Hub
-/// tokens only read: the hub has no control to grant.
-fn open_pair_socket(state: &Arc<HubState>, fingerprint: Option<String>, allow_manage: bool) {
-    let Some(dir) = ztop_core::paths::state_dir().map(|dir| dir.join("hub")) else {
-        return;
-    };
-    let held = state.clone();
-    let issue = ztop_agent::pair_socket::issuer(
-        move |rights| ztop_agent::pair_socket::start_on(&held.auth, rights),
-        false,
-        allow_manage,
-    );
-    match ztop_agent::pair_socket::listen(&dir, issue, fingerprint) {
-        Ok(true) => {}
-        Ok(false) => eprintln!(
-            "ztop-hub: another hub answers `ztop pair --hub` for this user; this one does not"
-        ),
-        Err(error) => eprintln!("ztop-hub: `ztop pair --hub` is unavailable: {error}"),
-    }
 }
 
 /// Start one poller per agent plus the retention prune. Each poller
