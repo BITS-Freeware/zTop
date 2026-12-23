@@ -81,7 +81,7 @@ jobs:
           bin=$(cargo test --no-run -p ztop-core --lib --message-format=json | jq -r 'select(.executable != null) | .executable' | tail -1)
           for t in gpu_energy_survives gpu_busy_survives smc_sensors_survive; do
             echo "== $t"
-            timeout 60 lldb --batch -o run -k "bt 30" -k "register read" -k "disassemble --pc --count 8" -k quit -- "$bin" "$t" --test-threads=1 --nocapture 2>&1 | tail -90 || true
+            perl -e 'alarm 60; exec @ARGV' lldb --batch -o run -k "bt 30" -k "register read" -k "disassemble --pc --count 8" -k quit -- "$bin" "$t" --test-threads=1 --nocapture 2>&1 | tail -90 || true
           done
           ioreg -r -c IOGPU -d 1 -w 0 | grep -E "class|PerformanceStatistics" | cut -c1-400 || true
       - run: scripts/check.sh
