@@ -14,7 +14,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The live Linux collector and `ztop replay` build a sample with the same code (decision 0086), so a replay now shows the shared memory, containers, temperatures, fans, and battery that `ztop capture` recorded.
-- The Homebrew formula builds v0.2.1.
 
 ### Fixed
 
@@ -41,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- The agent's memory no longer grows by tens of megabytes over its first hour. The history is packed (decision 0085): an hour of an 18-core Mac takes about 3 MB, where it took over 40 MB. `/v1/history` readings are rounded to a hundredth or a thousandth, its samples no longer carry `power_history`, and its answers are sent as they are built.
+- The agent's memory no longer grows past its budget over its first hour. The history is packed (decision 0085): an hour of an 18-core Mac takes about 3 MB, where it took over 40 MB. `/v1/history` readings are rounded to a hundredth or a thousandth, its samples no longer carry `power_history`, and its answers are sent as they are built.
 - The agent on macOS uses less CPU: it reads the process list every five seconds while nobody is looking at it, as on Linux, and no longer walks the disk registry or asks for SMC key sizes every second.
 - **`ztop` and `ztop agent` crashed within seconds on macOS 27.** The memory counters were requested with a count larger than the struct that receives them, and macOS 27 fills all of it, past the end of the stack buffer. The count now comes from the struct's size.
 - Compressed memory on macOS was wrong: the struct had a field out of order, so zTop reported file-backed pages as compressed, and counted them in used memory. It now matches `vm_stat`.

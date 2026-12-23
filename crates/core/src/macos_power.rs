@@ -859,6 +859,63 @@ mod tests {
         assert!(!smc_size_fits(u32::MAX));
     }
 
+    /// How often each live source is read below. 0.2.1 ended within
+    /// seconds of starting on an M5 Pro, while tests that read each
+    /// source once or twice passed.
+    const READS: usize = 40;
+
+    /// Runs `read` as a collector would, only faster.
+    fn repeat(mut read: impl FnMut()) {
+        for _ in 0..READS {
+            read();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    // Each source is read alone, so a source that breaks the process
+    // names itself. A machine without the source has nothing to read.
+
+    #[test]
+    fn gpu_energy_survives_repeated_samples() {
+        let Some(mut gpu) = GpuEnergy::new() else {
+            return;
+        };
+        repeat(|| {
+            if let Some(watts) = gpu.sample() {
+                // The counter moves in steps, so a short window can read
+                // far above the real draw; only its sign is certain.
+                assert!(watts.is_finite() && watts >= 0.0, "{watts} W");
+            }
+        });
+    }
+
+    #[test]
+    fn gpu_busy_survives_repeated_reads() {
+        let Some(gpu) = GpuUtil::new() else {
+            return;
+        };
+        repeat(|| {
+            if let Some(percent) = gpu.busy_percent() {
+                assert!((0.0..=100.0).contains(&percent), "{percent} %");
+            }
+        });
+    }
+
+    #[test]
+    fn smc_sensors_survive_repeated_reads() {
+        let Some(mut smc) = SmcConn::new() else {
+            return;
+        };
+        let mut first = Sensors::default();
+        smc.read_sensors(&mut first);
+        repeat(|| {
+            let mut again = Sensors::default();
+            smc.read_sensors(&mut again);
+            assert_eq!(again.temps.len(), first.temps.len());
+            assert_eq!(again.fans.len(), first.fans.len());
+        });
+    }
+
     #[test]
     fn power_history_starts_unavailable() {
         let history = PowerHistory::new();
