@@ -85,7 +85,8 @@ impl Startup {
 }
 
 /// An address held for a server that is still getting ready: nobody else
-/// can take it, and a client is refused until [`HeldPort::listen`].
+/// can take it, and no client gets a connection until
+/// [`HeldPort::listen`].
 struct HeldPort(tokio::net::TcpSocket);
 
 impl HeldPort {
@@ -116,7 +117,7 @@ mod tests {
     /// Regression: the port took connections while the server was still
     /// writing its certificate.
     #[tokio::test]
-    async fn a_held_port_refuses_until_the_server_is_ready() {
+    async fn a_held_port_takes_nobody_until_the_server_is_ready() {
         for bind in ["127.0.0.1", "::1"] {
             let bind: IpAddr = bind.parse().expect("an address");
             // A machine without IPv6 has no `::1` to hold.
@@ -125,11 +126,12 @@ mod tests {
                 continue;
             };
             let address = held.0.local_addr().expect("an address");
-            let early = tokio::net::TcpStream::connect(address).await;
-            assert_eq!(
-                early.expect_err("not yet").kind(),
-                io::ErrorKind::ConnectionRefused
+            // Linux refuses the connection; macOS leaves it unanswered.
+            let early = tokio::time::timeout(
+                std::time::Duration::from_millis(200),
+                tokio::net::TcpStream::connect(address),
             );
+            assert!(!matches!(early.await, Ok(Ok(_))), "not yet");
             let _listener = held.listen().expect("listening");
             tokio::net::TcpStream::connect(address)
                 .await
