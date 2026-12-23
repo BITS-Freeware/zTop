@@ -46,8 +46,7 @@ and the decision records in `docs/decisions/` carry the details.
 ## Pull requests
 
 - Small and focused; every commit green on `scripts/check.sh`.
-- Commit messages describe what changed and why, and name the milestone
-  (M0–M8) the work belongs to.
+- Commit messages describe what changed and why.
 
 ## License
 

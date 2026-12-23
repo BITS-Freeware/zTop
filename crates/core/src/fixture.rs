@@ -6,6 +6,7 @@
 //! sources as bytes — so collectors can be developed against recorded hosts
 //! and their tests never depend on the machine that runs them.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -101,6 +102,9 @@ impl CapturedInput {
 pub struct Fixture {
     dir: PathBuf,
     manifest: FixtureManifest,
+    /// Where each entry sits in the manifest: a capture of a busy host
+    /// holds thousands, and a replay asks for each by name.
+    index: HashMap<String, usize>,
 }
 
 impl Fixture {
@@ -125,7 +129,15 @@ impl Fixture {
                 });
             }
         }
-        Ok(Self { dir, manifest })
+        let mut index = HashMap::with_capacity(manifest.entries.len());
+        for (position, entry) in manifest.entries.iter().enumerate() {
+            index.entry(entry.name.clone()).or_insert(position);
+        }
+        Ok(Self {
+            dir,
+            manifest,
+            index,
+        })
     }
 
     /// The validated manifest.
@@ -136,6 +148,11 @@ impl Fixture {
     /// Names of all entries, in manifest order.
     pub fn entry_names(&self) -> impl Iterator<Item = &str> {
         self.manifest.entries.iter().map(|e| e.name.as_str())
+    }
+
+    /// Whether an entry of this name was recorded.
+    pub fn has(&self, name: &str) -> bool {
+        self.index.contains_key(name)
     }
 
     /// Raw bytes of one entry.
@@ -160,10 +177,9 @@ impl Fixture {
     }
 
     fn lookup(&self, name: &str) -> Result<&FixtureEntry, FixtureError> {
-        self.manifest
-            .entries
-            .iter()
-            .find(|e| e.name == name)
+        self.index
+            .get(name)
+            .map(|position| &self.manifest.entries[*position])
             .ok_or_else(|| FixtureError::BadEntry {
                 name: name.to_string(),
                 why: "not in manifest",
@@ -231,6 +247,21 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     std::io::Write::write_all(&mut file, bytes)
+}
+
+/// The entry name of a recorded path: `/proc/stat` is `proc-stat` and
+/// `/proc/sys/kernel/osrelease` is `proc-sys-kernel-osrelease`. Slashes
+/// become hyphens, and anything else a name may not hold becomes an
+/// underscore: a power supply can be called `ucsi-source-psy-USBC000:001`.
+pub(crate) fn entry_name(path: &str) -> String {
+    path.trim_start_matches('/')
+        .chars()
+        .map(|c| match c {
+            '/' => '-',
+            c if c.is_ascii_alphanumeric() || c == '-' || c == '_' => c,
+            _ => '_',
+        })
+        .collect()
 }
 
 /// Entry names are path components under `data/`; keep them boring and safe.
@@ -350,6 +381,24 @@ mod tests {
         let err = Fixture::open(&dir).expect_err("must reject");
         assert!(matches!(err, FixtureError::BadEntry { .. }));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Regression: a USB-C power supply's name holds a colon, which an
+    /// entry name may not, so `ztop capture` failed on such a laptop.
+    #[test]
+    fn every_path_has_a_valid_entry_name() {
+        for (path, name) in [
+            ("/proc/stat", "proc-stat"),
+            ("/proc/sys/kernel/osrelease", "proc-sys-kernel-osrelease"),
+            (
+                "/sys/class/power_supply/ucsi-source-psy-USBC000:001/type",
+                "sys-class-power_supply-ucsi-source-psy-USBC000_001-type",
+            ),
+            ("/sys/class/hwmon/a.b c/name", "sys-class-hwmon-a_b_c-name"),
+        ] {
+            assert_eq!(entry_name(path), name);
+            validate_name(name).expect("valid");
+        }
     }
 
     #[test]

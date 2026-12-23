@@ -215,6 +215,7 @@ mod mac {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::CapturedInput;
+    use crate::fixture::entry_name;
     use std::path::PathBuf;
 
     /// One thing to record: a single fixed file, or a glob of files.
@@ -259,6 +260,7 @@ mod linux {
         Source::Glob("/sys/class/hwmon/*/fan*_label"),
         Source::Glob("/sys/class/power_supply/*/type"),
         Source::Glob("/sys/class/power_supply/*/capacity"),
+        Source::Glob("/sys/class/power_supply/*/scope"),
         Source::Glob("/sys/class/power_supply/*/status"),
         Source::Glob("/sys/class/power_supply/*/energy_now"),
         Source::Glob("/sys/class/power_supply/*/energy_full"),
@@ -266,15 +268,6 @@ mod linux {
         Source::Glob("/sys/class/power_supply/*/voltage_now"),
         Source::Glob("/sys/class/power_supply/*/current_now"),
     ];
-
-    /// `/proc/stat` -> `proc-stat`, `/proc/sys/kernel/osrelease` ->
-    /// `proc-sys-kernel-osrelease`: slashes become hyphens and dots (none
-    /// occur in the recorded paths) become underscores.
-    pub(super) fn entry_name(path: &str) -> String {
-        path.trim_start_matches('/')
-            .replace('/', "-")
-            .replace('.', "_")
-    }
 
     /// Expand one glob pattern against the live filesystem, component by
     /// component. Entries that vanish mid-walk are simply skipped.
@@ -305,21 +298,33 @@ mod linux {
             .collect()
     }
 
+    /// One file as recorded: text, or bytes when it is not UTF-8, as the
+    /// files of a process with such a name or argument are not. `None`
+    /// when it cannot be read.
+    pub(super) fn read(path: &str) -> Option<CapturedInput> {
+        let name = entry_name(path);
+        Some(match String::from_utf8(std::fs::read(path).ok()?) {
+            Ok(text) => CapturedInput::text(name, text),
+            Err(error) => CapturedInput::bytes(name, error.into_bytes()),
+        })
+    }
+
+    /// Whether a capture records the file at `path`.
+    #[cfg(test)]
+    pub(super) fn records(path: &str) -> bool {
+        SOURCES.iter().any(|source| match source {
+            Source::File(file) => *file == path,
+            Source::Glob(pattern) => super::glob::path_matches(pattern, path),
+        })
+    }
+
     pub(super) fn collect() -> Vec<CapturedInput> {
         let mut inputs = Vec::new();
         for source in SOURCES {
             match source {
-                Source::File(path) => {
-                    if let Ok(text) = std::fs::read_to_string(path) {
-                        inputs.push(CapturedInput::text(entry_name(path), text));
-                    }
-                }
+                Source::File(path) => inputs.extend(read(path)),
                 Source::Glob(pattern) => {
-                    for path in expand(pattern) {
-                        if let Ok(text) = std::fs::read_to_string(&path) {
-                            inputs.push(CapturedInput::text(entry_name(&path), text));
-                        }
-                    }
+                    inputs.extend(expand(pattern).iter().filter_map(|path| read(path)));
                 }
             }
         }
@@ -369,14 +374,49 @@ mod tests {
         assert!(mac::sysctl_text("no.such.key.ztop").is_none());
     }
 
+    /// What the collector reads, a capture records: a file added to one
+    /// and not the other would be missing from every replay without a
+    /// word. Tasks are left out on purpose (a busy host has thousands).
     #[test]
     #[cfg(target_os = "linux")]
-    fn entry_names_map_slashes_and_dots() {
-        assert_eq!(linux::entry_name("/proc/stat"), "proc-stat");
-        assert_eq!(
-            linux::entry_name("/proc/sys/kernel/osrelease"),
-            "proc-sys-kernel-osrelease"
-        );
+    fn a_capture_records_every_file_the_collector_reads() {
+        use crate::linux::assemble::{Assembler, tests::FakeHost};
+        let host = FakeHost::new()
+            .with("/proc/42/comm", "app\n")
+            .with("/proc/diskstats", "")
+            .with("/sys/class/hwmon/hwmon0/name", "nvme\n")
+            .with("/sys/class/hwmon/hwmon0/temp1_input", "1\n")
+            .with("/sys/class/hwmon/hwmon0/temp1_label", "x\n")
+            .with("/sys/class/hwmon/hwmon0/fan1_input", "1\n");
+        let host = ["capacity", "scope", "status", "power_now", "current_now"]
+            .into_iter()
+            .chain(["voltage_now"])
+            .fold(host, |host, file| {
+                host.with(&format!("/sys/class/power_supply/BAT0/{file}"), "1\n")
+            });
+        Assembler::default()
+            .sample(&host, std::time::Instant::now())
+            .expect("a sample");
+        let asked = host.asked.borrow();
+        assert!(asked.len() > 25, "{asked:?}");
+        for path in asked.iter() {
+            assert!(linux::records(path), "a capture leaves out {path}");
+        }
+    }
+
+    /// Regression: one process whose files are not UTF-8 was left out of
+    /// the capture.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_file_that_is_not_utf8_is_recorded_as_bytes() {
+        let path = std::env::temp_dir().join(format!("ztop-capture-{}", std::process::id()));
+        std::fs::write(&path, b"\xffhid\n").expect("write");
+        let input = linux::read(path.to_str().expect("utf-8")).expect("read");
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(
+            input.data,
+            crate::fixture::FixtureData::Bytes(bytes) if bytes == b"\xffhid\n"
+        ));
     }
 
     #[test]

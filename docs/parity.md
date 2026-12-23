@@ -278,7 +278,7 @@ Check an item only when it works and a test or a recorded check shows it. Add th
 
 - [x] `ztop agent` with ring-buffer history
   - Protocol v1 over HTTP: `/v1/snapshot`, `/v1/processes`,
-    `/v1/history?seconds=N` from a 3,600-sample ring, `/healthz`,
+    `/v1/history?seconds=N&points=M` from a 3,600-sample ring, `/healthz`,
     `/v1/stream` live WebSocket; 503 "no sample yet" before the first
     sample; a dedicated sampler thread owns the collector.
     Tests: agent crate (10), including history window, ring drop and
