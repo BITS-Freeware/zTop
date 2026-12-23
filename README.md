@@ -2,7 +2,7 @@
 
 Resource monitoring for a mixed fleet of Macs and Linux machines.
 
-- **`ztop`**, a terminal utility for macOS (Homebrew) and Linux (apt). Run it on its own and it is a full interactive monitor, at least the equal of `htop` for processes and of `asitop` for Apple Silicon power, frequency and GPU data. Run `ztop agent` and it serves those metrics over pinned TLS; run `ztop hub` and one machine collects from every agent.
+- **`ztop`**, a terminal utility for macOS (Homebrew) and Linux (apt). Run it on its own and it is a full interactive monitor, at least the equal of `htop` for processes and of `asitop` for Apple Silicon power, frequency, and GPU data. Run `ztop agent` and it serves those metrics over pinned TLS; run `ztop hub` and one machine collects from every agent.
 - **zTop for Linux** (`desktop/`), a GTK4 desktop app that watches every machine at once through the agent and hub. See [desktop/README.md](desktop/README.md).
 - **zTop**, an app for iPad and Mac that does the same. The app is developed separately.
 
@@ -12,7 +12,7 @@ On Debian, Ubuntu or Raspberry Pi OS (64-bit), install `ztop` with:
 
 It adds zTop's signed apt repository, so `sudo apt upgrade` keeps it current. On Arch Linux and Omarchy, build the `ztop-monitor` package with makepkg ([packaging/arch](packaging/arch/README.md)). On a Mac, use the Homebrew formula in [packaging](packaging/README.md).
 
-Status: 0.1.0, an early release. See [ROADMAP.md](ROADMAP.md) for the plan, [DESIGN.md](DESIGN.md) for how it works, and [STATUS.md](STATUS.md) for where work stands.
+Status: 0.2, an early release. [DESIGN.md](DESIGN.md) says what zTop sets out to do, [docs/architecture.md](docs/architecture.md) how the code does it, [ROADMAP.md](ROADMAP.md) what comes next, and [STATUS.md](STATUS.md) where work stands.
 
 ## License
 

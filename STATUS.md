@@ -2,15 +2,16 @@
 
 Updated after every working session.
 
-- **Current milestone:** zTop for Linux is complete through L5 (packaging); next, the recorded runs on real hardware and the audit's low findings, then the next release.
+- **Current milestone:** zTop for Linux is complete through L5 (packaging); next, a release with the fourth review's fixes, and the recorded runs on real hardware.
 - **Last done:** L5 (decision 0083): a `ztop-desktop` .deb for amd64 and arm64, a Flatpak manifest built offline, the app's own icon and AppStream metadata, each installed and started under a test display in CI; before that, release 0.2.0.
-- **Next step:** the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.2.0` tag (`packaging/arch/prepare-aur.sh`); the outside security review; a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it. With the next release, the Arch `ztop-desktop` package installs the new icon and metadata.
-- **Blocked on:** nothing.
+- **Next step:** the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.2.0` tag (`packaging/arch/prepare-aur.sh`); a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it. With the next release, the Arch `ztop-desktop` package installs the new icon and metadata.
+- **Blocked on:** the first AUR upload: the AUR is not accepting new account registrations (2026-12-15), so it waits until they reopen.
 
 ## Log
 
 Newest first. One or two lines per session: what changed, what is next.
 
+- 2026-12-23 (documentation): `docs/architecture.md` is rewritten for what is built: the crates, the collectors, the agent and hub, the protocol's requests, and the tests. `docs/threat-model.md`, `DESIGN.md`, and `ROADMAP.md` no longer describe finished work as planned. `SECURITY.md` supports 0.2.x, takes the apps' reports too, and says no commissioned outside review has been done; outside review comes through private vulnerability reporting (decision 0084). Next: unchanged.
 - 2026-12-23 (test coverage): Measured with `cargo llvm-cov` on Linux: 90.2% of lines before, 93.9% after. `crates/ztop/tests/end_to_end.rs` runs the program itself: agents and a hub paired, read, and controlled over TLS, and the terminal interface in a terminal of its own. New unit tests cover every key, the NVIDIA reader against a stand-in driver, the background collector, and the hub's error answers. What is left is mostly errors a test cannot cause. Next: unchanged.
 - 2026-12-23 (terminal interface): `crates/tui/src/lib.rs` had grown to 8,000 lines. It is split into `ui` (the state), `input`, `draw`, and `run`, with the tests beside them by subject. Code moved, none of it changed. Next: unchanged.
 - 2026-12-23 (fourth review): Reviewed the code added since the third review, and the servers again. The agent and the hub refuse requests from web pages (decision 0087); a history answer is held to 24 MiB and takes `points=N` (decision 0088); "All cores" affinity covers hosts with more than 64 cores. Each has a regression test. Next: a release that carries them, and the apps asking for as many points as they draw.
