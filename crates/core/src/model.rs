@@ -197,7 +197,7 @@ pub struct Sample {
     /// the per-process counts.
     #[serde(default)]
     pub threads: Metric,
-    /// Kernel threads (Linux: processes whose parent is 0 or 2).
+    /// Kernel threads (Linux: the processes the kernel flags as its own).
     /// Unavailable on macOS.
     #[serde(default)]
     pub kernel_threads: Metric,

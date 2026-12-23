@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The live Linux collector and `ztop replay` build a sample with the same code (decision 0086), so a replay now shows the shared memory, containers, temperatures, fans, and battery that `ztop capture` recorded.
+
+### Fixed
+
+- Temperature labels on Linux follow the sensor's own number. A chip with a gap in its numbering, or with ten or more sensors, showed readings under another sensor's label.
+- The battery of a wireless mouse or keyboard no longer shows as the battery of a Linux desktop that has none.
+- `ztop capture` no longer fails on a Linux laptop whose USB-C power supply has a colon in its name, and it records processes whose name or arguments are not UTF-8.
+
 ## [0.2.1] - 2026-12-22
 
 ### Added
