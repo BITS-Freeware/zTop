@@ -90,8 +90,14 @@ impl Home {
     }
 
     fn serve_logging_to(&self, arguments: &[&str], log: impl Into<Stdio>) -> Server {
-        let server = self.start(arguments, log);
-        wait_for("the server's port", || server.connect());
+        let mut server = self.start(arguments, log);
+        wait_for("the server's port", || {
+            // A server that ended will never answer: say how it ended.
+            if let Some(status) = server.child.try_wait().expect("the server's state") {
+                panic!("the server ended: {status}");
+            }
+            server.connect()
+        });
         server
     }
 
