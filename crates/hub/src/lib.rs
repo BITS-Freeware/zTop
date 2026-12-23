@@ -1819,4 +1819,75 @@ mod tests {
         let response = get(dead_router, "/v1/snapshot?host=host-b").await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
+
+    #[test]
+    fn only_loopback_goes_without_tls() {
+        for (bind, tls, allowed) in [
+            ("127.0.0.1", false, true),
+            ("::1", false, true),
+            ("0.0.0.0", false, false),
+            ("::", false, false),
+            ("0.0.0.0", true, true),
+        ] {
+            let verdict = bind_rules(bind.parse().expect("an address"), tls);
+            assert_eq!(verdict.is_ok(), allowed, "{bind} with tls {tls}");
+        }
+    }
+
+    /// Requests that cannot be answered say what to ask for instead.
+    #[tokio::test]
+    async fn unanswerable_requests_say_why() {
+        let state = hub_with(two_agents(), false).await;
+        for (path, status, hint) in [
+            ("/v1/history", StatusCode::BAD_REQUEST, "?host=name"),
+            (
+                "/v1/history?host=nobody",
+                StatusCode::NOT_FOUND,
+                "/v1/hosts",
+            ),
+            (
+                "/v1/snapshot?host=nobody",
+                StatusCode::NOT_FOUND,
+                "/v1/hosts",
+            ),
+        ] {
+            let response = get(router(state.clone()), path).await;
+            assert_eq!(response.status(), status, "{path}");
+            let answer = text(response).await;
+            assert!(answer.contains(hint), "{path}: {answer}");
+        }
+        let empty = hub_with(HubConfig { agents: Vec::new() }, false).await;
+        let response = get(router(empty), "/v1/snapshot").await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(text(response).await.contains("agents.json"));
+    }
+
+    /// A store that stops working is a 500 for readers and a counted
+    /// failure for the pollers, and the count clears when it works again.
+    #[tokio::test]
+    async fn a_broken_store_is_reported_and_recovers() {
+        let state = hub_with(two_agents(), false).await;
+        let agent = state.config.agents[0].clone();
+        sqlx::query("ALTER TABLE samples RENAME TO aside")
+            .execute(&state.store.pool)
+            .await
+            .expect("rename");
+        let sample = a_sample("host-a", now_ms(), 1.0);
+        state.record(&agent, Ok(sample.clone())).await;
+        assert_eq!(state.failed_inserts(), 1);
+        let response = get(router(state.clone()), "/v1/history?host=host-a").await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        // The newest sample does not come from the store.
+        let response = get(router(state.clone()), "/v1/snapshot?host=host-a").await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let response = get(router(state.clone()), "/v1/snapshot?host=host-b").await;
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        sqlx::query("ALTER TABLE aside RENAME TO samples")
+            .execute(&state.store.pool)
+            .await
+            .expect("rename");
+        state.record(&agent, Ok(sample)).await;
+        assert_eq!(state.failed_inserts(), 0);
+    }
 }

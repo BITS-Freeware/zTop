@@ -1449,6 +1449,33 @@ mod tests {
         headers
     }
 
+    /// One request may name only so many pids, and nothing is sent when
+    /// it names more.
+    #[tokio::test]
+    async fn control_refuses_a_request_with_too_many_pids() {
+        let state = Arc::new(AgentState {
+            enforce_auth: true,
+            allow_control: true,
+            ..AgentState::default()
+        });
+        let token = control_token(&state, vec!["read".into(), "control".into()]);
+        for (count, expected) in [
+            (CONTROL_PID_LIMIT, StatusCode::OK),
+            (CONTROL_PID_LIMIT + 1, StatusCode::BAD_REQUEST),
+        ] {
+            let response = control(
+                State(state.clone()),
+                bearer(&token),
+                Json(ControlBody {
+                    pids: vec![0; count],
+                    action: ztop_core::control::Control::Signal(0),
+                }),
+            )
+            .await;
+            assert_eq!(response.status(), expected, "{count} pids");
+        }
+    }
+
     /// The response body as text.
     async fn body_text(response: axum::response::Response) -> String {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)

@@ -141,9 +141,10 @@ fn nvml() -> Option<&'static Nvml> {
 /// fail still lists with its name and unavailable metrics, matching the
 /// "say so, never fake" rule.
 pub(crate) fn nvidia_gpus() -> Vec<Gpu> {
-    let Some(nvml) = nvml() else {
-        return Vec::new();
-    };
+    nvml().map_or_else(Vec::new, gpus_of)
+}
+
+fn gpus_of(nvml: &Nvml) -> Vec<Gpu> {
     let (Some(count_fn), Some(handle_fn), Some(name_fn)) =
         (nvml.device_count, nvml.device_handle, nvml.device_name)
     else {
@@ -266,5 +267,131 @@ unsafe fn nvml_fan(nvml: &Nvml, device: *mut c_void) -> Metric {
         } else {
             Metric::unavailable(Unit::Percent)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A driver with three cards: 0 answers everything, 1 answers nothing
+    // but its handle, and 2 has no handle. A card's handle is its index
+    // plus one.
+    unsafe extern "C" fn count(out: *mut c_uint) -> c_int {
+        unsafe { *out = 3 };
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn no_cards(out: *mut c_uint) -> c_int {
+        unsafe { *out = 0 };
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn handle(index: c_uint, out: *mut *mut c_void) -> c_int {
+        if index == 2 {
+            return 1;
+        }
+        unsafe { *out = std::ptr::without_provenance_mut(index as usize + 1) };
+        NVML_SUCCESS
+    }
+    /// Write `value` for card 0; fail for any other.
+    unsafe fn answer<T>(device: *mut c_void, out: *mut T, value: T) -> c_int {
+        if device.addr() != 1 {
+            return 1;
+        }
+        unsafe { *out = value };
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn name(device: *mut c_void, out: *mut c_char, size: c_uint) -> c_int {
+        let name = c"NVIDIA Test 9000".to_bytes_with_nul();
+        assert!(name.len() <= size as usize);
+        if device.addr() != 1 {
+            return 1;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(name.as_ptr().cast(), out, name.len()) };
+        NVML_SUCCESS
+    }
+    unsafe extern "C" fn utilization(device: *mut c_void, out: *mut NvmlUtilization) -> c_int {
+        // Some drivers report more than the whole card.
+        let rates = NvmlUtilization {
+            gpu: 101,
+            memory: 7,
+        };
+        unsafe { answer(device, out, rates) }
+    }
+    unsafe extern "C" fn memory(device: *mut c_void, out: *mut NvmlMemory) -> c_int {
+        let memory = NvmlMemory {
+            total: 8 << 30,
+            free: 6 << 30,
+            used: 2 << 30,
+        };
+        unsafe { answer(device, out, memory) }
+    }
+    unsafe extern "C" fn power(device: *mut c_void, out: *mut c_uint) -> c_int {
+        unsafe { answer(device, out, 33_500) }
+    }
+    unsafe extern "C" fn temperature(device: *mut c_void, kind: c_int, out: *mut c_uint) -> c_int {
+        assert_eq!(kind, NVML_TEMPERATURE_GPU);
+        unsafe { answer(device, out, 61) }
+    }
+    unsafe extern "C" fn fan(device: *mut c_void, out: *mut c_uint) -> c_int {
+        unsafe { answer(device, out, 40) }
+    }
+
+    fn a_driver() -> Nvml {
+        Nvml {
+            _lib: std::ptr::null_mut(),
+            init: None,
+            device_count: Some(count),
+            device_handle: Some(handle),
+            device_name: Some(name),
+            utilization: Some(utilization),
+            memory: Some(memory),
+            power: Some(power),
+            temperature: Some(temperature),
+            fan: Some(fan),
+        }
+    }
+
+    #[test]
+    fn cards_list_what_the_driver_answers() {
+        let gpus = gpus_of(&a_driver());
+        assert_eq!(gpus.len(), 2, "a card without a handle is left out");
+        let gib = f64::from(1 << 30);
+        assert_eq!(
+            gpus[0],
+            Gpu {
+                name: "NVIDIA Test 9000".to_string(),
+                utilization: Metric::available(100.0, Unit::Percent),
+                memory_used: Metric::available(2.0 * gib, Unit::Bytes),
+                memory_total: Metric::available(8.0 * gib, Unit::Bytes),
+                watts: Metric::available(33.5, Unit::Watts),
+                temperature: Metric::available(61.0, Unit::Celsius),
+                fan_percent: Metric::available(40.0, Unit::Percent),
+            }
+        );
+    }
+
+    /// A read that fails is unavailable, never a zero that looks real.
+    #[test]
+    fn a_card_that_answers_nothing_says_so() {
+        let silent = Gpu {
+            name: "NVIDIA GPU 1".to_string(),
+            utilization: Metric::unavailable(Unit::Percent),
+            memory_used: Metric::unavailable(Unit::Bytes),
+            memory_total: Metric::unavailable(Unit::Bytes),
+            watts: Metric::unavailable(Unit::Watts),
+            temperature: Metric::unavailable(Unit::Celsius),
+            fan_percent: Metric::unavailable(Unit::Percent),
+        };
+        assert_eq!(gpus_of(&a_driver())[1], silent);
+    }
+
+    #[test]
+    fn no_cards_and_no_driver_list_nothing() {
+        let empty = Nvml {
+            device_count: Some(no_cards),
+            ..a_driver()
+        };
+        assert!(gpus_of(&empty).is_empty());
+        assert!(gpus_of(&Nvml::default()).is_empty());
     }
 }
