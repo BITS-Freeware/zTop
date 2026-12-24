@@ -175,13 +175,18 @@ pub(crate) fn draw_silicon(frame: &mut Frame, ui: &Ui, area: ratatui::layout::Re
 
     let rows = Layout::vertical([Constraint::Length(12), Constraint::Min(1)]).split(area);
 
-    let count = |metric: &Metric| {
-        if metric.available {
-            format!("{}", metric.value as u64)
-        } else {
-            "-".to_string()
-        }
-    };
+    // The kinds of core this chip has, fastest first: "6S + 12P".
+    let cores = [
+        (&asil.s_core_count, "S"),
+        (&asil.p_core_count, "P"),
+        (&asil.e_core_count, "E"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| count.available)
+    .map(|(count, kind)| format!("{}{kind}", count.value as u64))
+    .collect::<Vec<_>>()
+    .join(" + ");
+    let cores = if cores.is_empty() { "-" } else { &cores };
     let watt = |metric: &Metric| {
         if metric.available {
             format!("{:.1} W", metric.value)
@@ -228,11 +233,7 @@ pub(crate) fn draw_silicon(frame: &mut Frame, ui: &Ui, area: ratatui::layout::Re
         kv("Chip", chip.to_string()),
         kv(
             "Cores",
-            format!(
-                "{}P + {}E ({logical} logical, busy {busy_mean:.0}%)",
-                count(&asil.p_core_count),
-                count(&asil.e_core_count)
-            ),
+            format!("{cores} ({logical} logical, busy {busy_mean:.0}%)"),
         ),
         kv(
             "Per-core",

@@ -3,6 +3,23 @@
 
 use super::*;
 
+/// Each kind of core that the chip has is counted, and no other.
+#[test]
+fn the_silicon_screen_counts_super_cores() {
+    let mut sample = sample_with_silicon();
+    let silicon = &mut sample.apple_silicon;
+    silicon.s_core_count = Metric::available(6.0, Unit::Count);
+    silicon.p_core_count = Metric::available(12.0, Unit::Count);
+    silicon.e_core_count = Metric::unavailable(Unit::Count);
+    let mut ui = ui_with(Some(sample), None);
+    ui.screen = Screen::AppleSilicon;
+    let rows = render(&ui, 80, 24);
+    assert!(
+        rows.iter().any(|row| row.contains("6S + 12P (4 logical")),
+        "{rows:?}"
+    );
+}
+
 /// The Apple Silicon screen renders chip, cluster counts, power and the
 /// history chart — and none of the process table behind it.
 #[test]

@@ -226,6 +226,7 @@ fn visit(sample: &mut Sample, each: &mut impl FnMut(Slot<'_>)) {
     for value in [
         &mut silicon.e_core_count,
         &mut silicon.p_core_count,
+        &mut silicon.s_core_count,
         &mut silicon.e_cluster_busy_percent,
         &mut silicon.e_cluster_frequency_mhz,
         &mut silicon.p_cluster_busy_percent,
