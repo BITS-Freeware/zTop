@@ -11,10 +11,10 @@ rust-version.workspace = true
 clap = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
-ztop-agent = { path = "../agent", version = "0.2.2" }
-ztop-core = { path = "../core", version = "0.2.2" }
-ztop-hub = { path = "../hub", version = "0.2.2" }
-ztop-tui = { path = "../tui", version = "0.2.2" }
+ztop-agent = { path = "../agent", version = "0.2.1" }
+ztop-core = { path = "../core", version = "0.2.1" }
+ztop-hub = { path = "../hub", version = "0.2.1" }
+ztop-tui = { path = "../tui", version = "0.2.1" }
 
 [dev-dependencies]
 libc = { workspace = true }

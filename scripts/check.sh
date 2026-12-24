@@ -113,5 +113,24 @@ run packaging sh -c '
         plutil -lint packaging/launchd/com.ztop.agent.plist
     fi
 '
+# The newest version in the changelog is what a push to main publishes
+# (decision 0091), so everything that carries the version must agree.
+run release sh -c '
+    set -e
+    python3 -I .github/scripts/test_release_notes.py
+    version=$(python3 -I .github/scripts/release_notes.py version)
+    for line in \
+        "Cargo.toml:version = \"$version\"" \
+        "desktop/Cargo.toml:ztop-core = { path = \"../crates/core\", version = \"$version\" }" \
+        "packaging/arch/ztop-monitor/PKGBUILD:pkgver=$version" \
+        "packaging/arch/ztop-desktop/PKGBUILD:pkgver=$version"
+    do
+        file=${line%%:*}
+        if ! grep -qxF -- "${line#*:}" "$file"; then
+            echo "CHANGELOG.md says $version, but $file does not"
+            exit 1
+        fi
+    done
+'
 
 echo "check: all stages ok"
