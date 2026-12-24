@@ -330,11 +330,18 @@ fn system_text(osrelease: &str) -> String {
 /// wins, so `/` beats a later bind mount of the same device. The kernel
 /// escapes spaces and other separators in mount points as octal
 /// (`\040`); they are decoded. Lines that do not follow the field
-/// layout are skipped. The live collector resolves links and aliases
-/// first ([`parse_proc_mounts_with`]).
+/// layout are skipped, and so are disk images (`IMAGE_FILESYSTEMS`). The
+/// live collector resolves links and aliases first
+/// ([`parse_proc_mounts_with`]).
 pub fn parse_proc_mounts(text: &str) -> std::collections::HashMap<String, String> {
     parse_proc_mounts_with(text, |source, _| device_basename(source))
 }
+
+/// Filesystems that are built full and never written to, such as the
+/// squashfs of every installed snap. Without its mount point, a device
+/// keeps its IO counters and has no share used; with it, it would read
+/// as 100 percent full for good and hold every disk alert on.
+const IMAGE_FILESYSTEMS: [&str; 4] = ["squashfs", "erofs", "iso9660", "cramfs"];
 
 /// The last component of a `/dev/...` path.
 fn device_basename(source: &str) -> Option<String> {
@@ -356,6 +363,12 @@ pub fn parse_proc_mounts_with(
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.len() < 2 || !fields[0].starts_with("/dev/") {
+            continue;
+        }
+        if fields
+            .get(2)
+            .is_some_and(|fs| IMAGE_FILESYSTEMS.contains(fs))
+        {
             continue;
         }
         let source = unescape_mount_field(fields[0]);
@@ -1312,6 +1325,21 @@ mod tests {
         );
         assert_eq!(disks[0].mount, "/");
         assert_eq!(disks[1].mount, "/mnt/with space");
+    }
+
+    /// Every snap is a full, read-only image on a loop device.
+    #[test]
+    fn disk_images_are_not_mounts_that_fill_up() {
+        let mounts = parse_proc_mounts(
+            "/dev/loop0 /snap/core22/1 squashfs ro,nodev,relatime 0 0\n\
+             /dev/sr0 /media/disc iso9660 ro 0 0\n\
+             /dev/loop1 /mnt/backup ext4 rw 0 0\n\
+             /dev/sda1 /mnt/archive ext4 ro 0 0\n",
+        );
+        assert!(!mounts.contains_key("loop0"));
+        assert!(!mounts.contains_key("sr0"));
+        assert_eq!(mounts.get("loop1").map(String::as_str), Some("/mnt/backup"));
+        assert_eq!(mounts.get("sda1").map(String::as_str), Some("/mnt/archive"));
     }
 
     #[test]

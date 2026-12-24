@@ -28,8 +28,9 @@ use crate::model::{Disk, NetIf};
 ///
 /// Mounts whose device has no BSD name (network mounts, `localhost:/`)
 /// are skipped: the IO counters would be unavailable and the TUI's I/O
-/// line cannot rate them. Counters stay 0 when the IOKit registry offers
-/// nothing for the device.
+/// line cannot rate them. So are the system's own disk images, which
+/// never fill up (`MountRow::image`). Counters stay 0 when the IOKit
+/// registry offers nothing for the device.
 ///
 /// `drivers` remembers which IOKit driver counts each device's IO, so a
 /// sample reads those few entries and does not walk the registry.
@@ -64,16 +65,25 @@ struct MountRow {
     mount: String,
     total_bytes: u64,
     used_bytes: u64,
+    /// Read-only and kept out of the Finder: a disk image that macOS or
+    /// Xcode mounted for itself, such as a simulator runtime. It is
+    /// built full, so as a disk it would read as almost out of space for
+    /// good and hold every disk alert on.
+    image: bool,
 }
 
 /// One mount per BSD device: the slice with the shortest mount point.
 ///
 /// `disk1s1` and `disk1s5` both fold to device `disk1`, carrying the
 /// shortest mount (the root slice's `/`) as the representative mount.
-/// A mount whose device has no BSD name (network mounts) is skipped.
+/// A mount whose device has no BSD name (network mounts) is skipped, and
+/// so is a disk image.
 fn dedupe_by_device(mounts: Vec<MountRow>) -> Vec<Disk> {
     let mut best: HashMap<String, MountRow> = HashMap::new();
     for row in mounts {
+        if row.image {
+            continue;
+        }
         // A BSD device lives under /dev; anything else (a network mount
         // like `localhost:/export`) has no device to fold onto.
         let Some(device) = row.name.strip_prefix("/dev/").and_then(device_name) else {
@@ -151,11 +161,13 @@ fn statfs_mounts() -> Vec<MountRow> {
                 continue;
             }
             let frsize = st.f_bsize;
+            let image = (libc::MNT_RDONLY | libc::MNT_DONTBROWSE) as u32;
             rows.push(MountRow {
                 name,
                 mount,
                 total_bytes: st.f_blocks * frsize as u64,
                 used_bytes: st.f_blocks.saturating_sub(st.f_bavail) * frsize as u64,
+                image: st.f_flags & image == image,
             });
         }
     }
@@ -721,24 +733,52 @@ mod tests {
                 mount: "/System/Volumes/Preboot".into(),
                 total_bytes: 100,
                 used_bytes: 10,
+                image: false,
             },
             MountRow {
                 name: "/dev/disk1s5".into(),
                 mount: "/".into(),
                 total_bytes: 100,
                 used_bytes: 60,
+                image: false,
             },
             MountRow {
                 name: "localhost:/export".into(),
                 mount: "/net".into(),
                 total_bytes: 1,
                 used_bytes: 0,
+                image: false,
             },
         ]);
         assert_eq!(disks.len(), 1, "one device; the network mount is skipped");
         assert_eq!(disks[0].name, "disk1");
         assert_eq!(disks[0].mount, "/");
         assert!((disks[0].usage_pct - 60.0).abs() < 1e-9);
+    }
+
+    /// A Mac with Xcode mounts a disk image for each simulator runtime,
+    /// each about 97 percent full. The system volume is read-only too,
+    /// but it is the disk its owner sees.
+    #[test]
+    fn the_systems_own_disk_images_are_not_disks() {
+        let row = |name: &str, mount: &str, image| MountRow {
+            name: name.into(),
+            mount: mount.into(),
+            total_bytes: 100,
+            used_bytes: 97,
+            image,
+        };
+        let disks = dedupe_by_device(vec![
+            row("/dev/disk3s1s1", "/", false),
+            row(
+                "/dev/disk5s1",
+                "/Library/Developer/CoreSimulator/Volumes/iOS_1",
+                true,
+            ),
+            row("/dev/disk7s1", "/Volumes/Installer", false),
+        ]);
+        let names: Vec<&str> = disks.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["disk3", "disk7"]);
     }
 
     #[test]

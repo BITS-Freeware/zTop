@@ -45,15 +45,24 @@ mod live {
     /// (`/dev/vda`) but looked up by the `/proc/diskstats` name (`vda`),
     /// so no disk ever had a mount and `statvfs` never ran. Every disk
     /// whose device is mounted (by its `/dev` path, a `/dev/mapper` or
-    /// `/dev/disk/by-*` link) must carry a mount point and a capacity.
+    /// `/dev/disk/by-*` link) must carry a mount point and a capacity,
+    /// except a full, read-only image, which never fills up (decision
+    /// 0094).
     #[test]
     fn the_live_collector_fills_mounted_disks() {
         let sample = LinuxCollector::default().sample().expect("a live sample");
         let mounts = std::fs::read_to_string("/proc/mounts").expect("mounts");
         let mut mounted: Vec<String> = mounts
             .lines()
-            .filter_map(|line| line.split_whitespace().next())
-            .filter(|source| source.starts_with("/dev/"))
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                Some((fields.next()?, fields.nth(1)?))
+            })
+            .filter(|(source, kind)| {
+                source.starts_with("/dev/")
+                    && !["squashfs", "erofs", "iso9660", "cramfs"].contains(kind)
+            })
+            .map(|(source, _)| source)
             .filter_map(|source| std::fs::canonicalize(source).ok())
             .filter_map(|path| path.file_name()?.to_str().map(str::to_string))
             .filter(|name| sample.disks.iter().any(|disk| &disk.name == name))
