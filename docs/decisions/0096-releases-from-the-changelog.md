@@ -1,4 +1,4 @@
-# 0094 — A release is the merge that adds its version
+# 0096 — A release is the merge that adds its version
 
 Date: 2026-12-24
 Status: accepted

@@ -114,7 +114,7 @@ run packaging sh -c '
     fi
 '
 # The newest version in the changelog is what a push to main publishes
-# (decision 0094), so everything that carries the version must agree.
+# (decision 0096), so everything that carries the version must agree.
 run release sh -c '
     set -e
     python3 -IB .github/scripts/test_release_notes.py

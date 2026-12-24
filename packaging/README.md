@@ -118,7 +118,7 @@ ED6D`, expires 2029-11-08).
   `CHANGELOG.md` and moves the workspace and the packages to it. When CI
   has passed on `main`, the Release workflow tags that commit and
   publishes the release, with the changelog's section as its notes
-  (decision 0094). Nobody tags by hand. The Homebrew formula names the
+  (decision 0096). Nobody tags by hand. The Homebrew formula names the
   tag's commit, so it moves in a pull request afterwards.
 - `packaging/build-deb.sh` builds `dist/ztop_<version>-<build>_<arch>.deb`
   for this machine's architecture, on Linux. The build number is the

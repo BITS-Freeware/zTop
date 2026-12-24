@@ -34,6 +34,7 @@ use axum::{Json, Router};
 use serde::Serialize;
 use tokio::sync::broadcast::error::RecvError;
 use ztop_core::model::{Process, Sample};
+use ztop_core::prometheus::{self, Host};
 
 pub use history::spacing_ms;
 use history::{Answer, History, Window};
@@ -252,6 +253,7 @@ pub fn router(state: Arc<AgentState>) -> Router {
         .route("/v1/processes", get(processes))
         .route("/v1/history", get(history))
         .route("/v1/stream", get(stream))
+        .route("/metrics", get(metrics))
         .layer(middleware::from_fn_with_state(state.clone(), enforce_auth))
         .with_state(state)
 }
@@ -930,6 +932,27 @@ fn no_sample_yet() -> Response {
         .into_response()
 }
 
+/// `GET /metrics`: the latest sample for a Prometheus scraper (decision
+/// 0091). A scrape does not count as someone watching the process list.
+async fn metrics(State(state): State<Arc<AgentState>>) -> Response {
+    let Some(sample) = state.latest() else {
+        return no_sample_yet();
+    };
+    metrics_response(&[Host {
+        name: &sample.hostname,
+        sample: Some(&sample),
+    }])
+}
+
+/// The answer to one scrape, for the agent and the hub.
+pub fn metrics_response(hosts: &[Host]) -> Response {
+    (
+        [(axum::http::header::CONTENT_TYPE, prometheus::CONTENT_TYPE)],
+        prometheus::render(hosts),
+    )
+        .into_response()
+}
+
 /// `GET /v1/stream`: a WebSocket that carries every new sample as one
 /// text message, starting with the latest one; without thread rows
 /// unless `?threads=1`.
@@ -1537,6 +1560,43 @@ mod tests {
         .await
         .into_response();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn metrics_describe_the_latest_sample_without_waking_the_process_reader() {
+        let state = Arc::new(AgentState::default());
+        let early = metrics(State(state.clone())).await;
+        assert_eq!(early.status(), StatusCode::SERVICE_UNAVAILABLE);
+        state.push(a_sample_with_processes(3));
+        let response = metrics(State(state.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["content-type"], prometheus::CONTENT_TYPE);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let text = String::from_utf8(bytes.to_vec()).expect("text");
+        assert!(text.contains("ztop_host_up{host=\"host-a\"} 1\n"), "{text}");
+        assert!(
+            text.contains("ztop_processes{host=\"host-a\"} 3\n"),
+            "{text}"
+        );
+        assert_eq!(state.wanted(auth::now_ms()), (false, false));
+    }
+
+    #[tokio::test]
+    async fn metrics_need_a_token_wherever_the_rest_does() {
+        use tower::ServiceExt;
+        let state = Arc::new(AgentState {
+            enforce_auth: true,
+            ..AgentState::default()
+        });
+        state.push(a_sample());
+        let request = Request::builder()
+            .uri("/metrics")
+            .body(axum::body::Body::empty())
+            .expect("request");
+        let response = router(state).oneshot(request).await.expect("response");
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

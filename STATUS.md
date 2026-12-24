@@ -3,7 +3,7 @@
 Updated after every working session.
 
 - **Current milestone:** zTop for Linux is complete through L5 (packaging); next, a release with the fourth review's fixes, and the recorded runs on real hardware.
-- **Last done:** release 0.2.1 (macOS 27 crash fix, packed history), and after it the fourth review: its fixes, one Linux sample assembler, the terminal interface in modules, and end-to-end tests.
+- **Last done:** L5 (decision 0083): a `ztop-desktop` .deb for amd64 and arm64, a Flatpak manifest built offline, the app's own icon and AppStream metadata, each installed and started under a test display in CI; before that, release 0.2.0.
 - **Next step:** the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.2.0` tag (`packaging/arch/prepare-aur.sh`); a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it. With the next release, the Arch `ztop-desktop` package installs the new icon and metadata.
 - **Blocked on:** the first AUR upload: the AUR is not accepting new account registrations (2026-12-15), so it waits until they reopen.
 
@@ -11,7 +11,7 @@ Updated after every working session.
 
 Newest first. One or two lines per session: what changed, what is next.
 
-- 2026-12-24 (releases): A release is now the merge that adds its version to `CHANGELOG.md`: a workflow tags and publishes it once CI passes on `main` (decision 0094), and `scripts/check.sh` fails if the packages carry another version. A new push to a pull request stops the checks of the one before, which had kept macOS runners busy, and the end-to-end tests pick a port that nothing else answers on. Next: release 0.2.2, in its own pull request.
+- 2026-12-23 (Prometheus): The agent and the hub answer `GET /metrics` (decision 0091, `docs/prometheus.md`), under the same token rules as the rest, with one set of series for both. A paired agent was scraped over TLS by a real Prometheus, and `promtool check metrics` passes. The parity list ticks L5, which CI has proved since decision 0083. Next: unchanged.
 - 2026-12-23 (documentation): `docs/architecture.md` is rewritten for what is built: the crates, the collectors, the agent and hub, the protocol's requests, and the tests. `docs/threat-model.md`, `DESIGN.md`, and `ROADMAP.md` no longer describe finished work as planned. `SECURITY.md` supports 0.2.x, takes the apps' reports too, and says no commissioned outside review has been done; outside review comes through private vulnerability reporting (decision 0084). Next: unchanged.
 - 2026-12-23 (test coverage): Measured with `cargo llvm-cov` on Linux: 90.2% of lines before, 93.9% after. `crates/ztop/tests/end_to_end.rs` runs the program itself: agents and a hub paired, read, and controlled over TLS, and the terminal interface in a terminal of its own. New unit tests cover every key, the NVIDIA reader against a stand-in driver, the background collector, and the hub's error answers. What is left is mostly errors a test cannot cause. The tests found one defect: a server took connections before `ztop pair` had anything to ask. It now opens its port, its pairing socket, and its log in an order in which whichever a script waits for, the others work. Next: unchanged.
 - 2026-12-23 (terminal interface): `crates/tui/src/lib.rs` had grown to 8,000 lines. It is split into `ui` (the state), `input`, `draw`, and `run`, with the tests beside them by subject. Code moved, none of it changed. Next: unchanged.
