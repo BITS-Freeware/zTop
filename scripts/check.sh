@@ -117,7 +117,7 @@ run packaging sh -c '
 # (decision 0091), so everything that carries the version must agree.
 run release sh -c '
     set -e
-    python3 -I .github/scripts/test_release_notes.py
+    python3 -IB .github/scripts/test_release_notes.py
     version=$(python3 -I .github/scripts/release_notes.py version)
     for line in \
         "Cargo.toml:version = \"$version\"" \

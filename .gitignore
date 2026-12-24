@@ -11,3 +11,4 @@
 
 # The desktop app's own workspace
 /desktop/target
+__pycache__/
