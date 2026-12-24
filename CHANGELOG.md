@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `/v1/history` on the agent and the hub takes `points=N`, the most samples to send, spread evenly over the window (decision 0088).
+- A Mac shows the hottest and the average temperature of its CPU and of its GPU, on every Apple chip (decision 0090). An M5 showed only one temperature before. These replace the `CPU die` and `GPU` readings that some older chips had.
 
 ### Changed
 
@@ -17,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`ztop` and `ztop agent` 0.2.1 could still end within seconds on macOS 27**, seen on an M5 Pro. The GPU's power is now read the way other tools read it (decision 0089).
 - Temperature labels on Linux follow the sensor's own number. A chip with a gap in its numbering, or with ten or more sensors, showed readings under another sensor's label.
 - The battery of a wireless mouse or keyboard no longer shows as the battery of a Linux desktop that has none.
 - `ztop capture` no longer fails on a Linux laptop whose USB-C power supply has a colon in its name, and it records processes whose name or arguments are not UTF-8.

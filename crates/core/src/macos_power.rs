@@ -3,13 +3,14 @@
 //!
 //! Sources (decision 0011):
 //! - GPU watts: `GPU Energy` channel from IOReport "Energy Model" group.
-//! - SMC temperatures: TCMb (CPU composite), Te07..Te0i (CPU die),
-//!   Tg01 (GPU), Ta0P (ambient).
+//! - SMC temperatures: TCMb (CPU composite), every Tp and Te key (CPU)
+//!   and Tg key (GPU) as a hottest and an average, Ta0P (ambient)
+//!   (decision 0090).
 //! - SMC fans: F0Ac (current RPM), F0Mx (max RPM).
 //! - System power: PSTR (whole-system draw).
 
 use crate::model::*;
-use crate::power;
+use crate::power::{self, TempGroup};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -132,6 +133,7 @@ const TASK_NULL: task_t = 0;
 const KCFSTR_ENCODING_UTF8: u32 = 0x0800_0100;
 const SMC_INDEX: u32 = 2;
 const SMC_CMD_READ_BYTES: u8 = 5;
+const SMC_CMD_READ_INDEX: u8 = 8;
 const SMC_CMD_READ_KEYINFO: u8 = 9;
 /// The SMC's answer for a key the machine does not have.
 const SMC_KEY_NOT_FOUND: u8 = 0x84;
@@ -192,7 +194,13 @@ impl Owned {
     ///
     /// `object` is null, or an object the caller owns and hands over.
     unsafe fn new(object: CFTypeRef) -> Option<Self> {
-        (!object.is_null()).then_some(Self(object))
+        // Not `then_some`: that builds the value first, and dropping it
+        // would release null.
+        if object.is_null() {
+            None
+        } else {
+            Some(Self(object))
+        }
     }
 
     fn string(text: &std::ffi::CStr) -> Option<Self> {
@@ -405,31 +413,98 @@ impl SmcConn {
         Self::decode_value(dt, &bytes)
     }
 
-    /// Read all configured SMC sensors.
-    fn read_sensors(&mut self, sensors: &mut Sensors) {
-        // Temperatures
-        let temp_keys = [
-            ("TCMb", "CPU composite"),
-            ("Te07", "CPU die 7"),
-            ("Te08", "CPU die 8"),
-            ("Te09", "CPU die 9"),
-            ("Te0i", "CPU die i"),
-            ("Tg01", "GPU"),
-            ("Ta0P", "Ambient"),
-        ];
-        for (key, label) in &temp_keys {
-            if let Some(value) = self.read_key(key) {
-                sensors.temps.push(TempSensor {
-                    label: label.to_string(),
-                    celsius: Metric::available(value, Unit::Celsius),
-                });
-            }
+    /// The name of the key at `index` in the SMC's own list.
+    fn key_at(&self, index: u32) -> Option<String> {
+        let mut kd = SMCKeyData::new();
+        kd.data8 = SMC_CMD_READ_INDEX as i8;
+        kd.data32 = index;
+        let mut out_size = std::mem::size_of::<SMCKeyData>();
+        let kr = unsafe {
+            IOConnectCallStructMethod(
+                self.conn,
+                SMC_INDEX,
+                &kd as *const _ as *const _,
+                std::mem::size_of::<SMCKeyData>(),
+                &mut kd as *mut _ as *mut _,
+                &mut out_size,
+            )
+        };
+        if kr != KERN_SUCCESS || kd.result != 0 {
+            return None;
         }
+        String::from_utf8(kd.key.to_be_bytes().to_vec()).ok()
+    }
+
+    /// Every key of this Mac that belongs to a temperature group. The
+    /// names differ between chips, so they are asked for. On an Intel
+    /// Mac the same prefixes name other parts.
+    fn find_groups(&mut self) -> Vec<(TempGroup, String)> {
+        if !cfg!(target_arch = "aarch64") {
+            return Vec::new();
+        }
+        let count = self.read_key("#KEY").unwrap_or(0.0) as u32;
+        (0..count)
+            .filter_map(|index| {
+                let key = self.key_at(index)?;
+                Some((TempGroup::of(&key)?, key))
+            })
+            .collect()
+    }
+}
+
+// ── SMC sensors ──────────────────────────────────────────────────────
+/// How long the grouped temperatures stay fresh. An M5 Pro has 65 of
+/// these sensors, and each one read is a call to the SMC.
+const GROUPS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The temperatures, fans, and system power the SMC reports.
+#[derive(Debug)]
+struct SmcSensors {
+    smc: SmcConn,
+    /// The keys of the temperature groups, found once.
+    groups: Vec<(TempGroup, String)>,
+    group_temps: power::Every<Vec<TempSensor>>,
+}
+
+impl SmcSensors {
+    fn new() -> Option<Self> {
+        let mut smc = SmcConn::new()?;
+        Some(Self {
+            groups: smc.find_groups(),
+            smc,
+            group_temps: power::Every::new(GROUPS_EVERY),
+        })
+    }
+
+    fn read(&mut self, sensors: &mut Sensors) {
+        let Self {
+            smc,
+            groups,
+            group_temps,
+        } = self;
+        // Temperatures: one reading for the whole CPU, the groups, and
+        // the ambient sensor of the Macs that have one (decision 0090).
+        let single = |smc: &mut SmcConn, key: &str, label: &str| {
+            smc.read_key(key).map(|value| TempSensor {
+                label: label.to_string(),
+                celsius: Metric::available(value, Unit::Celsius),
+            })
+        };
+        let temps = &mut sensors.temps;
+        temps.extend(single(smc, "TCMb", "CPU composite"));
+        temps.extend(group_temps.get(Instant::now(), || {
+            let readings: Vec<(TempGroup, f64)> = groups
+                .iter()
+                .filter_map(|(group, key)| Some((*group, smc.read_key(key)?)))
+                .collect();
+            power::group_temps(&readings)
+        }));
+        temps.extend(single(smc, "Ta0P", "Ambient"));
 
         // Fans
         let fan_keys = [("F0Ac", "Fan 0 current"), ("F0Mx", "Fan 0 max")];
         for (key, label) in &fan_keys {
-            if let Some(value) = self.read_key(key) {
+            if let Some(value) = smc.read_key(key) {
                 sensors.fans.push(Fan {
                     label: label.to_string(),
                     rpm: Metric::available(value, Unit::RevolutionsPerMinute),
@@ -438,7 +513,7 @@ impl SmcConn {
         }
 
         // System power (PSTR)
-        if let Some(value) = self.read_key("PSTR") {
+        if let Some(value) = smc.read_key("PSTR") {
             sensors.system_watts = Metric::available(value, Unit::Watts);
         }
     }
@@ -656,7 +731,7 @@ fn thermal_pressure_level() -> Option<u8> {
 // ── Combined power collector ─────────────────────────────────────────
 #[derive(Debug)]
 pub struct MacOsPower {
-    smc: Option<SmcConn>,
+    smc: Option<SmcSensors>,
     gpu: Option<GpuEnergy>,
     gpu_util: Option<GpuUtil>,
     history: PowerHistory,
@@ -673,7 +748,7 @@ impl Default for MacOsPower {
 impl MacOsPower {
     pub fn new() -> Self {
         Self {
-            smc: SmcConn::new(),
+            smc: SmcSensors::new(),
             gpu: GpuEnergy::new(),
             gpu_util: GpuUtil::new(),
             history: PowerHistory::new(),
@@ -688,7 +763,7 @@ impl MacOsPower {
     pub fn sample(&mut self, sensors: &mut Sensors, silicon: &mut AppleSilicon, timestamp_ms: u64) {
         // SMC sensors (temps, fans, system power)
         if let Some(ref mut smc) = self.smc {
-            smc.read_sensors(sensors);
+            smc.read(sensors);
         }
 
         // GPU energy (delta-based, first sample is unavailable)
@@ -847,14 +922,14 @@ mod tests {
 
     #[test]
     fn smc_sensors_survive_repeated_reads() {
-        let Some(mut smc) = SmcConn::new() else {
+        let Some(mut smc) = SmcSensors::new() else {
             return;
         };
         let mut first = Sensors::default();
-        smc.read_sensors(&mut first);
+        smc.read(&mut first);
         repeat(|| {
             let mut again = Sensors::default();
-            smc.read_sensors(&mut again);
+            smc.read(&mut again);
             assert_eq!(again.temps.len(), first.temps.len());
             assert_eq!(again.fans.len(), first.fans.len());
         });
