@@ -17,6 +17,13 @@ right to tag.
   `main`. If the newest version in `CHANGELOG.md` has no tag, it creates
   the tag and the GitHub release on the commit CI tested, with that
   section as the notes. Any other push changes nothing.
+- Only the commit that added the version is published. A later commit
+  whose CI finishes first fails the run instead, because the notes do not
+  list its changes. If the version's own CI run failed or was dropped, it
+  is run again.
+- Versions are ordered as SemVer orders them, so 0.4.0 follows
+  0.4.0-beta.1. A version that is not newer than every tag, or a heading
+  that is not a version, fails the run.
 - A version is added in a pull request of its own, so merging it is the
   approval, and no other merge publishes a version by surprise. Until
   then, entries stay under "Unreleased".

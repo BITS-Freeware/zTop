@@ -40,21 +40,48 @@ jobs:
           SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          if ! python3 -I .github/scripts/release_notes.py check; then
+          notes=.github/scripts/release_notes.py
+          # check exits 1 when the changelog has no release yet, and 2 on an
+          # error such as a mistyped version heading, which must fail the run.
+          status=0
+          python3 -I "$notes" check || status=$?
+          if [ "$status" -eq 1 ]; then
             echo "CHANGELOG.md has no released version yet."
             exit 0
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
           fi
-          tag="v$(python3 -I .github/scripts/release_notes.py version)"
+          version="$(python3 -I "$notes" version)"
+          tag="v$version"
           if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
             echo "$tag exists already."
             exit 0
           fi
-          highest="$(git tag -l 'v[0-9]*' --sort=-v:refname | head -n 1)"
-          if [ -n "$highest" ] && [ "$(printf '%s\n%s\n' "$highest" "$tag" | sort -V | tail -n 1)" != "$tag" ]; then
-            echo "::error::$tag is older than the newest tag, $highest. Fix CHANGELOG.md."
-            exit 1
+          # Publish only from the commit that added the version, so a later
+          # merge whose CI happens to finish first can't carry unlisted changes
+          # into the release. The one exception is the commit that adds this
+          # workflow, which publishes a version that was already merged.
+          if git rev-parse -q --verify "$SHA^" >/dev/null &&
+             git cat-file -e "$SHA^:.github/workflows/release.yml" 2>/dev/null; then
+            before=""
+            if git show "$SHA^:CHANGELOG.md" > "$RUNNER_TEMP/parent-changelog.md" 2>/dev/null; then
+              before="$(python3 -I "$notes" version --file "$RUNNER_TEMP/parent-changelog.md" 2>/dev/null || true)"
+            fi
+            if [ "$before" = "$version" ]; then
+              echo "::error::$tag was added by an earlier commit, not $SHA, and has no release. Re-run CI for the commit that added it, or add a new version to CHANGELOG.md."
+              exit 1
+            fi
           fi
-          python3 -I .github/scripts/release_notes.py notes > "$RUNNER_TEMP/notes.md"
+          # Ordered by SemVer precedence, so a release follows its own betas.
+          status=0
+          highest="$(git tag -l 'v[0-9]*' | python3 -I "$notes" newer)" || status=$?
+          if [ "$status" -eq 1 ]; then
+            echo "::error::$tag is not newer than the newest tag, $highest. Fix CHANGELOG.md."
+            exit 1
+          elif [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          python3 -I "$notes" notes > "$RUNNER_TEMP/notes.md"
           flags=()
           case "$tag" in *-*) flags+=(--prerelease) ;; esac
           gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$tag" \
