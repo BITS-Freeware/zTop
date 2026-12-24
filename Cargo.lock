@@ -3415,6 +3415,7 @@ dependencies = [
  "time",
  "tokio",
  "tokio-rustls",
+ "tower",
  "ztop-core",
 ]
 

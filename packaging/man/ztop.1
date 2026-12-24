@@ -118,6 +118,14 @@ Hand out no codes once started.
 .TP
 .B \-\-tls
 Serve HTTPS with a self-signed certificate and enforce tokens.
+.SH METRICS
+The agent and the hub answer
+.B GET /metrics
+in the text format of Prometheus. With
+.B \-\-tls
+a scraper needs a token, and a read\-only one is enough. The setup and the
+list of metrics are in
+.IR docs/prometheus.md .
 .SH CONNECT OPTIONS
 .TP
 .BI target
