@@ -3,15 +3,15 @@
 //!
 //! Sources (decision 0011):
 //! - GPU watts: `GPU Energy` channel from IOReport "Energy Model" group.
-//! - SMC temperatures: TCMb (CPU composite), Te07..Te0i (CPU die),
-//!   Tg01 (GPU), Ta0P (ambient).
+//! - SMC temperatures: every Tp and Te key (CPU) and Tg key (GPU), as a
+//!   hottest and an average (decision 0090).
 //! - SMC fans: F0Ac (current RPM), F0Mx (max RPM).
 //! - System power: PSTR (whole-system draw).
 
 use crate::model::*;
-use crate::power;
+use crate::power::{self, TempGroup};
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ── CoreFoundation opaque types ──────────────────────────────────────
 type CFAllocatorRef = *const std::os::raw::c_void;
@@ -85,16 +85,29 @@ unsafe extern "C" {
     fn IOReportCreateSubscription(
         task: task_t,
         channels: CFMutableDictionaryRef,
-        subscription_out: *mut CFMutableDictionaryRef,
+        subscribed_out: *mut CFMutableDictionaryRef,
         reserved: u64,
         reserved2: *mut std::os::raw::c_void,
-    ) -> CFDictionaryRef;
+    ) -> CFTypeRef;
+    // The last argument of the three calls below is undocumented. Every
+    // known caller passes null, and so does zTop (decision 0089).
     fn IOReportCreateSamples(
-        subscription: CFDictionaryRef,
+        subscription: CFTypeRef,
         channels: CFMutableDictionaryRef,
-        previous_sample: *mut std::os::raw::c_void,
+        reserved: *mut std::os::raw::c_void,
     ) -> CFDictionaryRef;
-    fn IOReportSimpleGetIntegerValue(channel: CFDictionaryRef, error: *mut i32) -> u64;
+    fn IOReportCreateSamplesDelta(
+        previous: CFDictionaryRef,
+        current: CFDictionaryRef,
+        reserved: *mut std::os::raw::c_void,
+    ) -> CFDictionaryRef;
+    fn IOReportSimpleGetIntegerValue(
+        channel: CFDictionaryRef,
+        reserved: *mut std::os::raw::c_void,
+    ) -> i64;
+    fn IOReportChannelGetChannelName(channel: CFDictionaryRef) -> CFStringRef;
+    fn CFDictionaryGetTypeID() -> CFTypeID;
+    fn CFNumberGetTypeID() -> CFTypeID;
     fn CFArrayGetTypeID() -> CFTypeID;
 
     // IORegistry (GPU busy, decision 0033)
@@ -119,6 +132,7 @@ const TASK_NULL: task_t = 0;
 const KCFSTR_ENCODING_UTF8: u32 = 0x0800_0100;
 const SMC_INDEX: u32 = 2;
 const SMC_CMD_READ_BYTES: u8 = 5;
+const SMC_CMD_READ_INDEX: u8 = 8;
 const SMC_CMD_READ_KEYINFO: u8 = 9;
 /// The SMC's answer for a key the machine does not have.
 const SMC_KEY_NOT_FOUND: u8 = 0x84;
@@ -163,6 +177,62 @@ impl SMCKeyData {
 /// Whether an SMC key's reported data size fits the answer's 32 bytes.
 fn smc_size_fits(size: u32) -> bool {
     usize::try_from(size).is_ok_and(|size| size <= std::mem::size_of::<[u8; 32]>())
+}
+
+// ── CoreFoundation ownership ─────────────────────────────────────────
+/// A CoreFoundation object this process owns, from a `Create` or `Copy`
+/// call. It is released once, on drop, and never null.
+#[derive(Debug)]
+struct Owned(CFTypeRef);
+
+impl Owned {
+    /// Takes over what a `Create` or `Copy` call returned; `None` when
+    /// it returned null.
+    ///
+    /// # Safety
+    ///
+    /// `object` is null, or an object the caller owns and hands over.
+    unsafe fn new(object: CFTypeRef) -> Option<Self> {
+        // Not `then_some`: that builds the value first, and dropping it
+        // would release null.
+        if object.is_null() {
+            None
+        } else {
+            Some(Self(object))
+        }
+    }
+
+    fn string(text: &std::ffi::CStr) -> Option<Self> {
+        // SAFETY: the call copies the text and returns a new string.
+        unsafe {
+            Self::new(CFStringCreateWithCString(
+                std::ptr::null(),
+                text.as_ptr(),
+                KCFSTR_ENCODING_UTF8,
+            ))
+        }
+    }
+
+    /// The value under `key`, when this is a dictionary that has it. The
+    /// value belongs to the dictionary.
+    fn get(&self, key: &std::ffi::CStr) -> Option<CFTypeRef> {
+        let key = Self::string(key)?;
+        // SAFETY: both objects are alive, and this one is a dictionary.
+        unsafe {
+            if CFGetTypeID(self.0) != CFDictionaryGetTypeID() {
+                return None;
+            }
+            let value = CFDictionaryGetValue(self.0, key.0);
+            (!value.is_null()).then_some(value)
+        }
+    }
+}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: the object is ours, and nothing else releases it.
+        unsafe { CFRelease(self.0) };
+    }
 }
 
 // ── SMC connection ───────────────────────────────────────────────────
@@ -342,31 +412,97 @@ impl SmcConn {
         Self::decode_value(dt, &bytes)
     }
 
-    /// Read all configured SMC sensors.
-    fn read_sensors(&mut self, sensors: &mut Sensors) {
-        // Temperatures
-        let temp_keys = [
-            ("TCMb", "CPU composite"),
-            ("Te07", "CPU die 7"),
-            ("Te08", "CPU die 8"),
-            ("Te09", "CPU die 9"),
-            ("Te0i", "CPU die i"),
-            ("Tg01", "GPU"),
-            ("Ta0P", "Ambient"),
-        ];
-        for (key, label) in &temp_keys {
-            if let Some(value) = self.read_key(key) {
-                sensors.temps.push(TempSensor {
-                    label: label.to_string(),
-                    celsius: Metric::available(value, Unit::Celsius),
-                });
-            }
+    /// The name of the key at `index` in the SMC's own list.
+    fn key_at(&self, index: u32) -> Option<String> {
+        let mut kd = SMCKeyData::new();
+        kd.data8 = SMC_CMD_READ_INDEX as i8;
+        kd.data32 = index;
+        let mut out_size = std::mem::size_of::<SMCKeyData>();
+        let kr = unsafe {
+            IOConnectCallStructMethod(
+                self.conn,
+                SMC_INDEX,
+                &kd as *const _ as *const _,
+                std::mem::size_of::<SMCKeyData>(),
+                &mut kd as *mut _ as *mut _,
+                &mut out_size,
+            )
+        };
+        if kr != KERN_SUCCESS || kd.result != 0 {
+            return None;
         }
+        String::from_utf8(kd.key.to_be_bytes().to_vec()).ok()
+    }
+
+    /// Every key of this Mac that belongs to a temperature group. The
+    /// names differ between chips, so they are asked for. On an Intel
+    /// Mac the same prefixes name other parts.
+    fn find_groups(&mut self) -> Vec<(TempGroup, String)> {
+        if !cfg!(target_arch = "aarch64") {
+            return Vec::new();
+        }
+        let count = self.read_key("#KEY").unwrap_or(0.0) as u32;
+        (0..count)
+            .filter_map(|index| {
+                let key = self.key_at(index)?;
+                Some((TempGroup::of(&key)?, key))
+            })
+            .collect()
+    }
+}
+
+// ── SMC sensors ──────────────────────────────────────────────────────
+/// How long the grouped temperatures stay fresh while somebody watches,
+/// and while nobody does. An M5 Pro has 65 of these sensors, and each one
+/// read is a call to the SMC (decision 0097).
+const GROUPS_EVERY: Duration = Duration::from_secs(10);
+const IDLE_GROUPS_EVERY: Duration = Duration::from_secs(30);
+
+/// The temperatures, fans, and system power the SMC reports.
+#[derive(Debug)]
+struct SmcSensors {
+    smc: SmcConn,
+    /// The keys of the temperature groups, found once.
+    groups: Vec<(TempGroup, String)>,
+    group_temps: power::Every<Vec<TempSensor>>,
+    /// The fan's highest speed, which never changes.
+    fan_max: Option<f64>,
+}
+
+impl SmcSensors {
+    fn new() -> Option<Self> {
+        let mut smc = SmcConn::new()?;
+        Some(Self {
+            groups: smc.find_groups(),
+            fan_max: smc.read_key("F0Mx"),
+            smc,
+            group_temps: power::Every::new(GROUPS_EVERY),
+        })
+    }
+
+    fn read(&mut self, sensors: &mut Sensors) {
+        let Self {
+            smc,
+            groups,
+            group_temps,
+            fan_max,
+        } = self;
+        // Temperatures of the CPU and the GPU (decision 0090).
+        sensors.temps.extend(group_temps.get(Instant::now(), || {
+            let readings: Vec<(TempGroup, f64)> = groups
+                .iter()
+                .filter_map(|(group, key)| Some((*group, smc.read_key(key)?)))
+                .collect();
+            power::group_temps(&readings)
+        }));
 
         // Fans
-        let fan_keys = [("F0Ac", "Fan 0 current"), ("F0Mx", "Fan 0 max")];
-        for (key, label) in &fan_keys {
-            if let Some(value) = self.read_key(key) {
+        let fans = [
+            (smc.read_key("F0Ac"), "Fan 0 current"),
+            (*fan_max, "Fan 0 max"),
+        ];
+        for (value, label) in fans {
+            if let Some(value) = value {
                 sensors.fans.push(Fan {
                     label: label.to_string(),
                     rpm: Metric::available(value, Unit::RevolutionsPerMinute),
@@ -375,205 +511,131 @@ impl SmcConn {
         }
 
         // System power (PSTR)
-        if let Some(value) = self.read_key("PSTR") {
+        if let Some(value) = smc.read_key("PSTR") {
             sensors.system_watts = Metric::available(value, Unit::Watts);
         }
     }
 }
 
 // ── GPU Energy from IOReport ─────────────────────────────────────────
-// Call shapes verified by probes 17 and 20: IOReportCreateSubscription
-// takes TASK_NULL and returns the root dictionary plus the subscription
-// out-parameter; IOReportCreateSamples(root, subscription, previous)
-// yields a cooked sample whose IOReportSimpleGetIntegerValue reads the
-// cumulative counter, so the window energy is the difference of two
-// cooked readings. Channel names live in LegendChannel[2]; the channel
-// dicts in a sample carry no IOReportChannelName key. The channel,
-// root and subscription dictionaries live as long as the collector and
-// are released when it drops; each refresh releases the sample it
-// replaces, so one sample is alive at a time.
+/// How far apart two samples of the energy counters are: each one takes
+/// about a millisecond (decision 0097). The watts are the average over
+/// that time, and stand until the next pair.
+const ENERGY_EVERY: Duration = Duration::from_secs(5);
+/// The shortest first window: the counter moves in steps, so a shorter
+/// one can read far above the real draw.
+const FIRST_WINDOW: Duration = Duration::from_millis(500);
+
+// A subscription to the "Energy Model" group is sampled once per refresh,
+// and `IOReportCreateSamplesDelta` gives what each channel counted since
+// the sample before (decision 0089). The delta carries its own channel
+// list, which need not keep the order of the request, so `GPU Energy` is
+// found by name each time. The group holds a handful of channels.
 #[derive(Debug)]
 struct GpuEnergy {
-    channels: CFMutableDictionaryRef,
-    root: CFDictionaryRef,
-    subscription: CFMutableDictionaryRef,
-    prev_sample: CFDictionaryRef,
-    prev_value: Option<i64>,
-    prev_at: Instant,
-    index: Option<CFIndex>,
-    primed: bool,
+    previous: Owned,
+    previous_at: Instant,
+    /// The watts over the last window, `None` before the first one ends.
+    watts: Option<f64>,
+    subscription: Owned,
+    /// The channels the subscription settled on, which samples take.
+    subscribed: Owned,
 }
 
 impl GpuEnergy {
     fn new() -> Option<Self> {
+        let group = Owned::string(c"Energy Model")?;
+        // SAFETY: each call gets live objects, and what it returns or
+        // stores in `subscribed` is a new reference.
+        let (subscription, subscribed) = unsafe {
+            let channels = Owned::new(
+                IOReportCopyChannelsInGroup(group.0, std::ptr::null(), 0, 0, 0).cast_const(),
+            )?;
+            let mut subscribed: CFMutableDictionaryRef = std::ptr::null_mut();
+            let subscription = Owned::new(IOReportCreateSubscription(
+                TASK_NULL,
+                channels.0.cast_mut(),
+                &mut subscribed,
+                0,
+                std::ptr::null_mut(),
+            ));
+            let subscribed = Owned::new(subscribed.cast_const());
+            (subscription?, subscribed?)
+        };
+        let previous = Self::read(&subscription, &subscribed)?;
+        Some(GpuEnergy {
+            previous,
+            previous_at: Instant::now(),
+            watts: None,
+            subscription,
+            subscribed,
+        })
+    }
+
+    /// Every subscribed channel's counter as it stands now.
+    fn read(subscription: &Owned, subscribed: &Owned) -> Option<Owned> {
+        // SAFETY: both objects are alive, and the sample is a new one.
         unsafe {
-            let name = CFStringCreateWithCString(
-                std::ptr::null(),
-                c"Energy Model".as_ptr() as *const _,
-                KCFSTR_ENCODING_UTF8,
-            );
-            let channels = IOReportCopyChannelsInGroup(name, std::ptr::null(), 0, 0, 0);
-            CFRelease(name as CFTypeRef);
-            if channels.is_null() {
-                return None;
-            }
-            let mut sub: CFMutableDictionaryRef = std::ptr::null_mut();
-            let root =
-                IOReportCreateSubscription(TASK_NULL, channels, &mut sub, 0, std::ptr::null_mut());
-            // Every early return releases what was created so far: a
-            // collector that cannot start must not leak its setup.
-            let give_up = |samples: &[CFDictionaryRef]| {
-                for &sample in samples {
-                    CFRelease(sample as CFTypeRef);
-                }
-                if !sub.is_null() {
-                    CFRelease(sub as CFTypeRef);
-                }
-                if !root.is_null() {
-                    CFRelease(root as CFTypeRef);
-                }
-                CFRelease(channels as CFTypeRef);
-                None
-            };
-            if root.is_null() || sub.is_null() {
-                return give_up(&[]);
-            }
-            // Baseline sample, then a cooked sample over a zero window:
-            // cooked dicts carry LegendChannel names and readable values.
-            let s1 = IOReportCreateSamples(root, sub, std::ptr::null_mut());
-            if s1.is_null() {
-                return give_up(&[]);
-            }
-            let s2 = IOReportCreateSamples(root, sub, s1 as *mut _);
-            CFRelease(s1 as CFTypeRef);
-            if s2.is_null() {
-                return give_up(&[]);
-            }
-            let index = Self::gpu_index(s2);
-            let value = match index {
-                Some(i) => Self::read_index(s2, i),
-                None => None,
-            };
-            if index.is_some() && value.is_none() {
-                return give_up(&[s2]);
-            }
-            Some(GpuEnergy {
-                channels,
-                root,
-                subscription: sub,
-                prev_sample: s2,
-                prev_value: value,
-                prev_at: Instant::now(),
-                index,
-                primed: false,
-            })
+            Owned::new(IOReportCreateSamples(
+                subscription.0,
+                subscribed.0.cast_mut(),
+                std::ptr::null_mut(),
+            ))
         }
     }
 
-    /// Index of the `GPU Energy` channel in a sample's channel array.
-    fn gpu_index(sample: CFDictionaryRef) -> Option<CFIndex> {
+    /// The nanojoules `GPU Energy` counted in `delta`.
+    fn gpu_energy(delta: &Owned) -> Option<i64> {
+        let wanted = Owned::string(c"GPU Energy")?;
+        let channels = delta.get(c"IOReportChannels")?;
+        // SAFETY: the array and what it holds live as long as `delta`,
+        // and every object is checked before it is used as its type.
         unsafe {
-            let channels_key = CFStringCreateWithCString(
-                std::ptr::null(),
-                c"IOReportChannels".as_ptr() as *const _,
-                KCFSTR_ENCODING_UTF8,
-            );
-            let arr = CFDictionaryGetValue(sample, channels_key);
-            CFRelease(channels_key as CFTypeRef);
-            if arr.is_null() {
+            if CFGetTypeID(channels) != CFArrayGetTypeID() {
                 return None;
             }
-            let legend_key = CFStringCreateWithCString(
-                std::ptr::null(),
-                c"LegendChannel".as_ptr() as *const _,
-                KCFSTR_ENCODING_UTF8,
-            );
-            let target = CFStringCreateWithCString(
-                std::ptr::null(),
-                c"GPU Energy".as_ptr() as *const _,
-                KCFSTR_ENCODING_UTF8,
-            );
-            let mut found: Option<CFIndex> = None;
-            let count = CFArrayGetCount(arr);
-            for i in 0..count {
-                let chan = CFArrayGetValueAtIndex(arr, i);
-                if chan.is_null() {
-                    continue;
-                }
-                // The display name is the third element of the legend array.
-                let legend = CFDictionaryGetValue(chan, legend_key);
-                if legend.is_null() || CFGetTypeID(legend) != CFArrayGetTypeID() {
-                    continue;
-                }
-                let name = CFArrayGetValueAtIndex(legend, 2);
-                if name.is_null() || CFGetTypeID(name) != CFStringGetTypeID() {
-                    continue;
-                }
-                if CFStringCompare(name, target, 0) == 0 {
-                    found = Some(i);
-                    break;
-                }
-            }
-            CFRelease(legend_key as CFTypeRef);
-            CFRelease(target as CFTypeRef);
-            found
+            (0..CFArrayGetCount(channels))
+                .map(|i| CFArrayGetValueAtIndex(channels, i))
+                .filter(|channel| !channel.is_null())
+                .find(|channel| {
+                    let name = IOReportChannelGetChannelName(*channel);
+                    !name.is_null()
+                        && CFGetTypeID(name) == CFStringGetTypeID()
+                        && CFStringCompare(name, wanted.0, 0) == 0
+                })
+                .map(|channel| IOReportSimpleGetIntegerValue(channel, std::ptr::null_mut()))
         }
     }
 
-    /// Cumulative GPU Energy reading at `index`, None when unreadable.
-    fn read_index(sample: CFDictionaryRef, index: CFIndex) -> Option<i64> {
-        unsafe {
-            let channels_key = CFStringCreateWithCString(
-                std::ptr::null(),
-                c"IOReportChannels".as_ptr() as *const _,
-                KCFSTR_ENCODING_UTF8,
-            );
-            let arr = CFDictionaryGetValue(sample, channels_key);
-            CFRelease(channels_key as CFTypeRef);
-            if arr.is_null() || index < 0 || index >= CFArrayGetCount(arr) {
-                return None;
-            }
-            let chan = CFArrayGetValueAtIndex(arr, index);
-            if chan.is_null() {
-                return None;
-            }
-            let mut err: i32 = 0;
-            let value = IOReportSimpleGetIntegerValue(chan, &mut err);
-            if err != 0 {
-                return None;
-            }
-            Some(value as i64)
+    /// The draw as of now: the average over the last window. A new window
+    /// closes every [`ENERGY_EVERY`]; the first one is as short as the
+    /// time between two samples, so a reading is there early.
+    fn watts(&mut self) -> Option<f64> {
+        let open_for = self.previous_at.elapsed();
+        if open_for >= ENERGY_EVERY || (self.watts.is_none() && open_for >= FIRST_WINDOW) {
+            self.watts = self.sample();
         }
+        self.watts
     }
 
-    /// Watts over the window since the previous readable sample. The
-    /// first call only primes the baseline (no rate yet), mirroring the
-    /// CPU-rate contract of the live collector.
+    /// Watts over the window since the previous sample, which this ends.
     fn sample(&mut self) -> Option<f64> {
+        let current = Self::read(&self.subscription, &self.subscribed)?;
         let now = Instant::now();
-        let cooked = unsafe {
-            IOReportCreateSamples(self.root, self.subscription, self.prev_sample as *mut _)
+        // SAFETY: both samples are alive, and the delta is a new object.
+        let delta = unsafe {
+            Owned::new(IOReportCreateSamplesDelta(
+                self.previous.0,
+                current.0,
+                std::ptr::null_mut(),
+            ))
         };
-        if cooked.is_null() {
-            return None;
-        }
-        // The previous sample is replaced, so it is released: one
-        // sample lives at a time, not one per refresh.
-        let previous = std::mem::replace(&mut self.prev_sample, cooked);
-        unsafe { CFRelease(previous as CFTypeRef) };
-        let index = self.index?;
-        let value = Self::read_index(cooked, index)?;
-        let elapsed = now.duration_since(self.prev_at).as_secs_f64();
-        let watts = if self.primed {
-            let delta = value.checked_sub(self.prev_value?)?;
-            power::watts_from_energy_delta(delta, elapsed)
-        } else {
-            None
-        };
-        self.prev_value = Some(value);
-        self.prev_at = now;
-        self.primed = true;
-        watts
+        let elapsed = now.duration_since(self.previous_at).as_secs_f64();
+        self.previous = current;
+        self.previous_at = now;
+        // A channel that cannot be read answers with a negative number,
+        // which the conversion refuses.
+        power::watts_from_energy_delta(Self::gpu_energy(&delta?)?, elapsed)
     }
 }
 
@@ -630,60 +692,30 @@ impl GpuUtil {
     /// does not carry it. Instantaneous, so it is available from the
     /// first sample — no delta priming.
     fn busy_percent(&self) -> Option<f64> {
-        unsafe {
-            // Only the one property is copied out: the entry's others are
-            // large, and this runs every sample.
-            let perf_key = CFStringCreateWithCString(
+        let key = Owned::string(c"PerformanceStatistics")?;
+        // Only the one property is copied out: the entry's others are
+        // large, and this runs every sample.
+        // SAFETY: the service and the key are alive, and the property is
+        // a copy that belongs to the caller.
+        let statistics = unsafe {
+            Owned::new(IORegistryEntryCreateCFProperty(
+                self.service,
+                key.0,
                 std::ptr::null(),
-                c"PerformanceStatistics".as_ptr() as *const _,
-                KCFSTR_ENCODING_UTF8,
-            );
-            let perf = IORegistryEntryCreateCFProperty(self.service, perf_key, std::ptr::null(), 0);
-            CFRelease(perf_key as CFTypeRef);
-            let read = if perf.is_null() {
-                None
-            } else {
-                let stat_key = CFStringCreateWithCString(
-                    std::ptr::null(),
-                    c"Device Utilization %".as_ptr() as *const _,
-                    KCFSTR_ENCODING_UTF8,
-                );
-                let stat = CFDictionaryGetValue(perf as CFDictionaryRef, stat_key);
-                CFRelease(stat_key as CFTypeRef);
-                if stat.is_null() {
-                    None
-                } else {
-                    let mut value: i64 = 0;
-                    // kCFNumberSInt64Type = 4; CF converts any number type.
-                    // Zero is a legitimate idle reading; reject only
-                    // negative junk and cap the top (a 2^63 sentinel
-                    // would clamp to 100 otherwise).
-                    if CFNumberGetValue(stat, 4, &mut value as *mut _ as *mut _) && value >= 0 {
-                        Some(value.min(100) as f64)
-                    } else {
-                        None
-                    }
-                }
-            };
-            // The dictionary is ours; the values referenced from it are
-            // not, so only it is released.
-            if !perf.is_null() {
-                CFRelease(perf);
-            }
-            read
-        }
-    }
-}
-
-impl Drop for GpuEnergy {
-    /// The collector owns its setup and its one live sample.
-    fn drop(&mut self) {
-        unsafe {
-            CFRelease(self.prev_sample as CFTypeRef);
-            CFRelease(self.subscription as CFTypeRef);
-            CFRelease(self.root as CFTypeRef);
-            CFRelease(self.channels as CFTypeRef);
-        }
+                0,
+            ))
+        }?;
+        let busy = statistics.get(c"Device Utilization %")?;
+        let mut value: i64 = 0;
+        // SAFETY: `busy` lives as long as `statistics` and is a number,
+        // and kCFNumberSInt64Type = 4 fills an i64 from any number type.
+        let read = unsafe {
+            CFGetTypeID(busy) == CFNumberGetTypeID()
+                && CFNumberGetValue(busy, 4, (&raw mut value).cast())
+        };
+        // Zero is a legitimate idle reading; reject only negative junk
+        // and cap the top (a 2^63 sentinel would clamp to 100 otherwise).
+        (read && value >= 0).then(|| value.min(100) as f64)
     }
 }
 
@@ -712,7 +744,7 @@ fn thermal_pressure_level() -> Option<u8> {
 // ── Combined power collector ─────────────────────────────────────────
 #[derive(Debug)]
 pub struct MacOsPower {
-    smc: Option<SmcConn>,
+    smc: Option<SmcSensors>,
     gpu: Option<GpuEnergy>,
     gpu_util: Option<GpuUtil>,
     history: PowerHistory,
@@ -729,11 +761,23 @@ impl Default for MacOsPower {
 impl MacOsPower {
     pub fn new() -> Self {
         Self {
-            smc: SmcConn::new(),
+            smc: SmcSensors::new(),
             gpu: GpuEnergy::new(),
             gpu_util: GpuUtil::new(),
             history: PowerHistory::new(),
             thermal: power::Every::new(power::THERMAL_EVERY),
+        }
+    }
+
+    /// Whether somebody reads the samples: the temperatures are read less
+    /// often while nobody does.
+    pub fn watched(&mut self, watched: bool) {
+        if let Some(smc) = &mut self.smc {
+            smc.group_temps.set_every(if watched {
+                GROUPS_EVERY
+            } else {
+                IDLE_GROUPS_EVERY
+            });
         }
     }
 
@@ -744,12 +788,12 @@ impl MacOsPower {
     pub fn sample(&mut self, sensors: &mut Sensors, silicon: &mut AppleSilicon, timestamp_ms: u64) {
         // SMC sensors (temps, fans, system power)
         if let Some(ref mut smc) = self.smc {
-            smc.read_sensors(sensors);
+            smc.read(sensors);
         }
 
         // GPU energy (delta-based, first sample is unavailable)
         if let Some(ref mut gpu) = self.gpu
-            && let Some(watts) = gpu.sample()
+            && let Some(watts) = gpu.watts()
         {
             sensors.gpu_watts = Metric::available(watts, Unit::Watts);
         }
@@ -857,6 +901,83 @@ mod tests {
         assert!(smc_size_fits(32));
         assert!(!smc_size_fits(33));
         assert!(!smc_size_fits(u32::MAX));
+    }
+
+    /// How often each live source is read below. 0.2.1 ended within
+    /// seconds of starting on an M5 Pro, while tests that read each
+    /// source once or twice passed.
+    const READS: usize = 40;
+
+    /// Runs `read` as a collector would, only faster.
+    fn repeat(mut read: impl FnMut()) {
+        for _ in 0..READS {
+            read();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    // Each source is read alone, so a source that breaks the process
+    // names itself. A machine without the source has nothing to read.
+
+    #[test]
+    fn gpu_energy_survives_repeated_samples() {
+        let Some(mut gpu) = GpuEnergy::new() else {
+            return;
+        };
+        repeat(|| {
+            if let Some(watts) = gpu.sample() {
+                // The counter moves in steps, so a short window can read
+                // far above the real draw; only its sign is certain.
+                assert!(watts.is_finite() && watts >= 0.0, "{watts} W");
+            }
+        });
+    }
+
+    /// The watts stand between two windows, so a sampler that asks every
+    /// second pays for the counters every fifth time.
+    #[test]
+    fn gpu_watts_stand_until_the_next_window() {
+        let Some(mut gpu) = GpuEnergy::new() else {
+            return;
+        };
+        assert_eq!(gpu.watts(), None, "the first window is still open");
+        std::thread::sleep(FIRST_WINDOW);
+        let Some(first) = gpu.watts() else {
+            return;
+        };
+        let closed = gpu.previous_at;
+        assert_eq!(gpu.watts(), Some(first));
+        assert_eq!(gpu.previous_at, closed);
+        gpu.previous_at = closed - ENERGY_EVERY;
+        gpu.watts();
+        assert!(gpu.previous_at > closed);
+    }
+
+    #[test]
+    fn gpu_busy_survives_repeated_reads() {
+        let Some(gpu) = GpuUtil::new() else {
+            return;
+        };
+        repeat(|| {
+            if let Some(percent) = gpu.busy_percent() {
+                assert!((0.0..=100.0).contains(&percent), "{percent} %");
+            }
+        });
+    }
+
+    #[test]
+    fn smc_sensors_survive_repeated_reads() {
+        let Some(mut smc) = SmcSensors::new() else {
+            return;
+        };
+        let mut first = Sensors::default();
+        smc.read(&mut first);
+        repeat(|| {
+            let mut again = Sensors::default();
+            smc.read(&mut again);
+            assert_eq!(again.temps.len(), first.temps.len());
+            assert_eq!(again.fans.len(), first.fans.len());
+        });
     }
 
     #[test]

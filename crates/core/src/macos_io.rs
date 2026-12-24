@@ -16,9 +16,8 @@
 //!   slice's shortest mount point (usually `/`).
 //! - Network counters: the route-control-list sysctl
 //!   (`NET_RT_IFLIST2`), one `if_msghdr2` per interface carrying the
-//!   lifetime byte and packet counters of `if_data64`. Interface names
-//!   come from `if_indextoname`, injected as a closure so the parser
-//!   stays a pure, testable function.
+//!   lifetime byte and packet counters of `if_data64`, and the name of
+//!   the interface behind them (decision 0097).
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -51,8 +50,7 @@ pub(crate) fn read_disks(drivers: &mut DiskDrivers) -> Vec<Disk> {
 /// Reads every interface the kernel reports as one [`NetIf`].
 ///
 /// The list stays complete — loopback included — exactly like the Linux
-/// collector's `/proc/net/dev` view; interfaces the kernel names are
-/// resolved through `if_indextoname`.
+/// collector's `/proc/net/dev` view.
 pub(crate) fn read_net() -> Vec<NetIf> {
     let raw = iflist2_bytes();
     parse_iflist2(&raw, if_indextoname)
@@ -498,8 +496,9 @@ pub struct IfCounters {
 
 /// Parses the raw `NET_RT_IFLIST2` dump into per-interface entries.
 ///
-/// `name_of` resolves an interface index to its kernel name (`lo0`);
-/// messages whose index resolves to nothing are skipped, as are the
+/// A message carries its interface's name. `name_of` resolves the index
+/// of one that does not, which costs a walk through every interface, and
+/// a message with no name either way is skipped, as are the
 /// non-interface messages and any bytes after a truncated final message.
 /// The parser is pure so a fabricated byte dump tests it without
 /// hardware.
@@ -521,7 +520,7 @@ pub fn parse_iflist2(data: &[u8], name_of: impl Fn(u32) -> Option<String>) -> Ve
         let Some(counters) = if_msghdr2_counters(message) else {
             continue;
         };
-        let Some(name) = name_of(counters.index) else {
+        let Some(name) = link_name(message).or_else(|| name_of(counters.index)) else {
             continue;
         };
         out.push(NetIf {
@@ -565,7 +564,21 @@ fn if_msghdr2_counters(message: &[u8]) -> Option<IfCounters> {
     })
 }
 
-/// `if_indextoname(3)`, the parser's live name resolver.
+/// The interface name in an `if_msghdr2` message: the `sockaddr_dl` that
+/// follows the 160-byte header. Its family is at byte 1, the length of
+/// the name at byte 5, and the name itself starts at byte 8.
+fn link_name(message: &[u8]) -> Option<String> {
+    const AF_LINK: u8 = 18;
+    let address = message.get(160..)?;
+    if *address.get(1)? != AF_LINK {
+        return None;
+    }
+    let length = usize::from(*address.get(5)?);
+    let name = std::str::from_utf8(address.get(8..8 + length)?).ok()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+/// `if_indextoname(3)`, for a message without a name.
 fn if_indextoname(index: u32) -> Option<String> {
     let mut buf = [0 as std::os::raw::c_char; libc::IF_NAMESIZE];
     unsafe {
@@ -660,6 +673,37 @@ mod tests {
         assert_eq!(parsed[1].name, "lo0");
         assert_eq!(parsed[1].rx_bytes, 100);
         assert!(parsed[1].rx_rate.is_none(), "the parser fills no rates");
+    }
+
+    /// The same message with the interface's `sockaddr_dl` behind it.
+    fn named_ifmsg(index: u32, name: &[u8]) -> Vec<u8> {
+        let mut m = ifmsg(index, 1, 2, 3, 4);
+        let mut address = vec![20, 18, index as u8, 0, 6, name.len() as u8, 0, 0];
+        address.extend(name);
+        address.resize(20, 0);
+        m.extend(address);
+        let length = m.len() as u16;
+        m[0..2].copy_from_slice(&length.to_ne_bytes());
+        m
+    }
+
+    #[test]
+    fn iflist2_takes_the_name_a_message_carries() {
+        let unasked = |index| -> Option<String> { panic!("asked for {index}") };
+        let parsed = parse_iflist2(&named_ifmsg(12, b"utun4"), unasked);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "utun4");
+        assert_eq!(parsed[0].rx_bytes, 1);
+
+        // No name, a length past the end, or another address family:
+        // the index is looked up instead.
+        let mut long = named_ifmsg(7, b"en0");
+        long[165] = 200;
+        let mut other = named_ifmsg(7, b"en9");
+        other[161] = 2;
+        for message in [named_ifmsg(7, b""), long, other] {
+            assert_eq!(parse_iflist2(&message, names)[0].name, "en0");
+        }
     }
 
     #[test]

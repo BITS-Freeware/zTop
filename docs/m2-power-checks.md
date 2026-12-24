@@ -18,7 +18,7 @@ behavioral cross-checks.
 | --- | --- | --- |
 | GPU watts | IOReport `Energy Model` group, `GPU Energy` channel: delta of a cumulative nanjoule counter between two cooked samples | Probe under a Metal burner: delta ≈ 34.77e9 nJ over a 4 s window ≈ 8.7 W; idle 0.3–2.7 W in repeated peeks |
 | System watts | AppleSMC key `PSTR` (`flt`, 4 bytes) | Probe reads 5.72–6.24 W idle, 17 W while the machine compiles; rises under load |
-| Temperatures | AppleSMC keys (`TCMb` CPU composite, `Te07`–`Te0i` CPU dies, `Tg01` GPU, `Ta0P` ambient) | Probe values 28–49 °C idle on the same host the fixtures were recorded on; die readings cluster within ~1 °C of each other |
+| Temperatures | AppleSMC keys: every `Tp` and `Te` key (CPU) and `Tg` key (GPU), as a hottest and an average (decision 0090) | All keys read on an M5 Pro at rest, under a CPU load, and under a GPU load: one `Tp0` key for each core, and the `Tg` keys the hottest under the GPU load |
 | Fan speeds | AppleSMC keys `F0Ac` (current), `F0Mx` (maximum) | Probe reads 1000–1001 RPM idle current, 4900–4906 RPM maximum across three independent probes |
 | CPU energy | — | **Unavailable**: enumerating all 8,709 IOReport channels finds only 6 energy-unit channels (GPU + 5 PCIe); none is CPU |
 | CPU frequency | — | **Unavailable**: no unprivileged sysctl or IOReport channel exposes live per-core MHz on this host |

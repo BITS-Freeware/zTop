@@ -90,17 +90,20 @@ impl Home {
     }
 
     fn serve_logging_to(&self, arguments: &[&str], log: impl Into<Stdio>) -> Server {
-        let server = self.start(arguments, log);
-        wait_for("the server's port", || server.connect());
+        let mut server = self.start(arguments, log);
+        wait_for("the server's port", || {
+            // A server that ended will never answer: say how it ended.
+            if let Some(status) = server.child.try_wait().expect("the server's state") {
+                panic!("the server ended: {status}");
+            }
+            server.connect()
+        });
         server
     }
 
     /// Start a server, and wait for nothing.
     fn start(&self, arguments: &[&str], log: impl Into<Stdio>) -> Server {
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .and_then(|listener| listener.local_addr())
-            .expect("a free port")
-            .port();
+        let port = free_port();
         let child = self
             .ztop(arguments)
             .args(["--port", &port.to_string()])
@@ -122,6 +125,20 @@ impl Home {
         let text = |key: &str| offer[key].as_str().expect(key).to_string();
         (text("code"), text("fingerprint"))
     }
+}
+
+/// A port nothing uses. Nothing ever listens on it here: a program that
+/// another test starts at this moment holds a copy of every open socket
+/// until it runs, and a copy that listens would answer in the server's
+/// place.
+fn free_port() -> u16 {
+    let socket = tokio::net::TcpSocket::new_v4().expect("a socket");
+    socket.set_reuseaddr(true).expect("a shared port");
+    socket
+        .bind(([127, 0, 0, 1], 0).into())
+        .and_then(|()| socket.local_addr())
+        .expect("a free port")
+        .port()
 }
 
 impl Drop for Home {
@@ -217,15 +234,14 @@ fn an_agent_is_paired_read_and_controlled() {
     assert_eq!(home.output(&["fingerprint"], "").trim(), pin);
     let stranger = home.failure(&["connect", target, "--tls", "--once"], "");
     assert!(stranger.contains("no saved trust"), "{stranger}");
+    // The code goes in once, even when the agent has no sample to show
+    // yet: offered again it is a wrong guess, and the agent then answers
+    // 429 for a second.
+    let once = ["connect", target, "--tls", "--once"];
+    let first = [&once[..], &["--pin", &pin, "--code", "-"]].concat();
+    home.run(&first, &format!("{code}\n"));
     let paired = wait_for("the first sample", || {
-        let once = ["connect", target, "--tls", "--once"];
-        let first = [&once[..], &["--pin", &pin, "--code", "-"]].concat();
-        let saved = home.run(&once, "");
-        let output = if saved.status.success() {
-            saved
-        } else {
-            home.run(&first, &format!("{code}\n"))
-        };
+        let output = home.run(&once, "");
         output
             .status
             .success()

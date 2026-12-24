@@ -6,6 +6,9 @@
 //! names and paths are captured and scrubbed out of committed fixtures by
 //! `scripts/scrub-fixture.py` (decision 0007).
 
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use crate::fixture::CapturedInput;
 
 /// Read every known macOS input of this host.
@@ -225,29 +228,36 @@ fn boottime() -> Option<(i64, i64)> {
 /// integer status byte and the name last in quotes. `utime` and `stime`
 /// are cumulative CPU nanoseconds (mach absolute ticks converted with
 /// `mach_timebase_info`), `rss` resident bytes and `threads` the thread
-/// count, from `PROC_PIDTASKINFO`; the kernel denies that call for other
+/// count, from `PROC_PIDTASKALLINFO`; the kernel denies that call for other
 /// users' processes, and then those four fields are `-` (decision 0009:
 /// unavailable, never faked). The committed fixture scrubs `name` and the
 /// quoted path (decision 0007); the live collector reads the real values.
 fn process_entry() -> CapturedInput {
-    CapturedInput::text("processes", processes_text())
+    CapturedInput::text("processes", processes_text(&mut PathCache::default()))
 }
 
 /// The `processes` text the capture records and the live collector parses
 /// (decision 0010). One line per process: pid, ppid, status, uid, user and
 /// system CPU in nanoseconds, RSS in bytes, thread count, quoted name and
 /// — when readable — the quoted executable path.
-pub(crate) fn processes_text() -> String {
+pub(crate) fn processes_text(paths: &mut PathCache) -> String {
     let pids = list_pids();
     let tb = task_timebase();
     let mut text = String::new();
+    paths.start_scan(Instant::now());
     for pid in pids {
-        let Some(bsd) = bsd_info(pid) else {
-            continue;
+        // One call answers for the caller's own processes. The kernel
+        // denies it for the others, which are asked for what it allows.
+        let (bsd, task) = match all_info(pid) {
+            Some((bsd, task)) => (bsd, Some(task)),
+            None => match bsd_info(pid) {
+                Some(bsd) => (bsd, None),
+                None => continue,
+            },
         };
         // Names can contain spaces; keep them in a quoted tail field.
         let name = bsd.comm.replace(['\\', '"'], " ");
-        let (utime, stime, rss, threads) = match task_info(pid) {
+        let (utime, stime, rss, threads) = match task {
             Some(task) => (
                 ticks_to_ns(task.total_user, tb).to_string(),
                 ticks_to_ns(task.total_system, tb).to_string(),
@@ -265,7 +275,7 @@ pub(crate) fn processes_text() -> String {
         // to a full command line (argv itself needs entitlements). It
         // joins the line as a second quoted field; when unreadable the
         // field is left out and the command stays unavailable.
-        match pid_path(pid) {
+        match paths.path(pid, &bsd.comm) {
             Some(path) => {
                 let path = path.replace(['\\', '"'], " ");
                 text.push_str(&format!(
@@ -280,6 +290,42 @@ pub(crate) fn processes_text() -> String {
         }
     }
     text
+}
+
+/// The executable path of each process, asked of the kernel once and
+/// again every [`PATHS_EVERY`]: asking is the dearest part of a process
+/// scan, and the answer hardly ever changes (decision 0097).
+#[derive(Debug, Default)]
+pub(crate) struct PathCache {
+    asked: Option<Instant>,
+    /// Per pid, the process's short name when it was asked and the
+    /// answer. The name changes when a process runs another program, and
+    /// almost always when another process gets the pid.
+    paths: HashMap<u32, (String, Option<String>)>,
+}
+
+/// How long a path may be wrong when a new process has both the pid and
+/// the name of one that ended.
+const PATHS_EVERY: Duration = Duration::from_secs(30);
+
+impl PathCache {
+    /// Forget the answers when they are old, and with them the processes
+    /// that have ended.
+    fn start_scan(&mut self, now: Instant) {
+        let fresh = |asked: Instant| now.saturating_duration_since(asked) < PATHS_EVERY;
+        if !self.asked.is_some_and(fresh) {
+            self.asked = Some(now);
+            self.paths.clear();
+        }
+    }
+
+    fn path(&mut self, pid: u32, comm: &str) -> Option<&str> {
+        let known = self.paths.get(&pid).is_some_and(|(name, _)| name == comm);
+        if !known {
+            self.paths.insert(pid, (comm.to_string(), pid_path(pid)));
+        }
+        self.paths.get(&pid)?.1.as_deref()
+    }
 }
 
 /// The executable path for one pid via libproc's `proc_pidpath`; the
@@ -375,19 +421,83 @@ fn bsd_info(pid: u32) -> Option<BsdInfo> {
         if n as usize != std::mem::size_of::<ProcBsdShortInfo>() {
             return None;
         }
-        let end = info.comm.iter().position(|&b| b == 0).unwrap_or(16);
-        let comm = String::from_utf8_lossy(&info.comm[..end]).into_owned();
         Some(BsdInfo {
             ppid: info.ppid,
             status: info.status,
             uid: info.uid,
-            comm,
+            comm: comm_text(&info.comm),
         })
     }
 }
 
-/// Thread count of one process via `PROC_PIDTASKINFO`.
-const PROC_PIDTASKINFO: u32 = 4;
+/// `PROC_PIDTASKALLINFO`: `proc_bsdinfo` and `proc_taskinfo` in one answer.
+const PROC_PIDTASKALLINFO: u32 = 2;
+
+/// `struct proc_bsdinfo` (136 bytes), field for field.
+#[repr(C)]
+struct ProcBsdInfo {
+    flags: u32,
+    status: u32,
+    xstatus: u32,
+    pid: u32,
+    ppid: u32,
+    uid: u32,
+    gid: u32,
+    ruid: u32,
+    rgid: u32,
+    svuid: u32,
+    svgid: u32,
+    rfu: u32,
+    comm: [u8; 16],
+    name: [u8; 32],
+    nfiles: u32,
+    pgid: u32,
+    pjobc: u32,
+    tdev: u32,
+    tpgid: u32,
+    nice: i32,
+    start_sec: u64,
+    start_usec: u64,
+}
+const _: () = assert!(std::mem::size_of::<ProcBsdInfo>() == 136);
+
+/// `struct proc_taskallinfo` (232 bytes).
+#[repr(C)]
+struct ProcTaskAllInfo {
+    bsd: ProcBsdInfo,
+    task: ProcTaskInfo,
+}
+const _: () = assert!(std::mem::size_of::<ProcTaskAllInfo>() == 232);
+
+/// The BSD info and the task info of one process. Unprivileged callers are
+/// denied this for other users' processes; the caller then marks the task
+/// fields unavailable.
+fn all_info(pid: u32) -> Option<(BsdInfo, ProcTaskInfo)> {
+    let size = std::mem::size_of::<ProcTaskAllInfo>() as i32;
+    // SAFETY: every bit pattern is a valid value of the struct's integer
+    // fields, and the kernel writes at most the size it is given.
+    let info = unsafe {
+        let mut info = std::mem::zeroed::<ProcTaskAllInfo>();
+        let buffer = (&raw mut info).cast();
+        if proc_pidinfo(pid as i32, PROC_PIDTASKALLINFO, 0, buffer, size) != size {
+            return None;
+        }
+        info
+    };
+    let bsd = BsdInfo {
+        ppid: info.bsd.ppid,
+        status: info.bsd.status,
+        uid: info.bsd.uid,
+        comm: comm_text(&info.bsd.comm),
+    };
+    Some((bsd, info.task))
+}
+
+/// A `comm` field up to its first zero.
+fn comm_text(comm: &[u8; 16]) -> String {
+    let end = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+    String::from_utf8_lossy(&comm[..end]).into_owned()
+}
 
 /// `struct proc_taskinfo` (96 bytes): byte and microsecond counts are u64,
 /// the counters i32, ending at `priority`. Matches the SDK layout; the size
@@ -414,25 +524,6 @@ struct ProcTaskInfo {
     priority: i32,
 }
 const _: () = assert!(std::mem::size_of::<ProcTaskInfo>() == 96);
-
-/// Read the task info of one process. Unprivileged callers are denied this
-/// for other users' processes; the caller then marks the fields unavailable.
-fn task_info(pid: u32) -> Option<ProcTaskInfo> {
-    unsafe {
-        let mut info = std::mem::zeroed::<ProcTaskInfo>();
-        let n = proc_pidinfo(
-            pid as i32,
-            PROC_PIDTASKINFO,
-            0,
-            &mut info as *mut _ as *mut core::ffi::c_void,
-            std::mem::size_of::<ProcTaskInfo>() as i32,
-        );
-        if n as usize != std::mem::size_of::<ProcTaskInfo>() {
-            return None;
-        }
-        Some(info)
-    }
-}
 
 /// `struct mach_timebase_info`: nanoseconds per absolute-time tick is
 /// `numer / denom` (this host: 125/3, i.e. 24 MHz ticks). Boot-stable.
@@ -697,6 +788,41 @@ mod tests {
                 .all(|f| f.bytes().all(|b| b.is_ascii_digit()))),
             "some process carries taskinfo values: {text}"
         );
+    }
+
+    /// Both ways to read a process say the same about this one, and the
+    /// task half is really this process's.
+    #[test]
+    fn one_call_answers_for_our_own_process() {
+        let pid = std::process::id();
+        let (all, task) = all_info(pid).expect("our own process");
+        let short = bsd_info(pid).expect("our own process");
+        assert_eq!(all.comm, short.comm);
+        assert_eq!((all.ppid, all.uid), (short.ppid, short.uid));
+        assert_eq!(all.ppid, std::os::unix::process::parent_id());
+        assert!(task.threadnum > 0 && task.resident_size > 1024 * 1024);
+    }
+
+    #[test]
+    fn a_path_is_kept_until_the_name_changes_or_it_is_old() {
+        let pid = std::process::id();
+        let ours = pid_path(pid).expect("our own path");
+        let start = Instant::now();
+        let mut paths = PathCache::default();
+        paths.start_scan(start);
+        assert_eq!(paths.path(pid, "a"), Some(ours.as_str()));
+
+        // Mark the kept answer, to tell it from a new one.
+        let mark = |paths: &mut PathCache| {
+            paths.paths.get_mut(&pid).expect("kept").1 = Some("kept".into());
+        };
+        mark(&mut paths);
+        paths.start_scan(start + PATHS_EVERY / 2);
+        assert_eq!(paths.path(pid, "a"), Some("kept"));
+        assert_eq!(paths.path(pid, "b"), Some(ours.as_str()));
+        mark(&mut paths);
+        paths.start_scan(start + PATHS_EVERY);
+        assert_eq!(paths.path(pid, "b"), Some(ours.as_str()));
     }
 
     /// Regression: the count given to `host_statistics64` was larger than
