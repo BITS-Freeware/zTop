@@ -26,6 +26,7 @@ use serde_json::json;
 use ztop_agent::auth;
 use ztop_core::collector::Collector;
 use ztop_core::model::Sample;
+use ztop_core::prometheus::Host;
 
 /// How often the hub asks each agent for a sample. The agents sample
 /// at the same cadence, so this keeps the hub's history one poll
@@ -549,6 +550,7 @@ pub fn router(state: Arc<HubState>) -> Router {
         .route("/v1/history", get(history))
         .route("/v1/tokens", get(tokens_list))
         .route("/v1/tokens/{id}", delete(tokens_revoke))
+        .route("/metrics", get(metrics))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             enforce_auth,
@@ -717,6 +719,27 @@ async fn snapshot(State(state): State<Arc<HubState>>, query: Query<HostQuery>) -
         )
             .into_response(),
     }
+}
+
+/// `GET /metrics`: every machine's latest sample for a Prometheus
+/// scraper, under the names the hub's config gives them (decision 0091).
+/// A machine that stopped answering reports only that it is down.
+async fn metrics(State(state): State<Arc<HubState>>) -> Response {
+    let names: Vec<(&str, bool)> = state
+        .config
+        .agents
+        .iter()
+        .map(|agent| (agent.name.as_str(), state.state_of(&agent.name) == "live"))
+        .collect();
+    let latest = state.latest.lock().expect("latest");
+    let hosts: Vec<Host> = names
+        .into_iter()
+        .map(|(name, live)| Host {
+            name,
+            sample: latest.get(name).filter(|_| live),
+        })
+        .collect();
+    ztop_agent::metrics_response(&hosts)
 }
 
 /// `GET /v1/history?host=name&seconds=N&points=M`: the hub's stored
@@ -1338,6 +1361,31 @@ mod tests {
                 .expect("response");
             assert_eq!(response.status(), expected, "{header}: {value}");
         }
+    }
+
+    #[tokio::test]
+    async fn metrics_cover_the_fleet_and_drop_a_machine_that_went_quiet() {
+        let state = hub_with(two_agents(), false).await;
+        let agent = state.config.agents[0].clone();
+        state
+            .record(&agent, Ok(a_sample("its-own-name", now_ms(), 1.5)))
+            .await;
+        let load = "ztop_load_average{host=\"host-a\",window=\"1m\"} 1.5\n";
+        let body = text(get(router(state.clone()), "/metrics").await).await;
+        assert!(body.contains("ztop_host_up{host=\"host-a\"} 1\n"), "{body}");
+        assert!(body.contains("ztop_host_up{host=\"host-b\"} 0\n"), "{body}");
+        assert!(body.contains(load) && !body.contains("its-own-name"));
+        // Long after its last answer, the old readings are gone.
+        state
+            .statuses
+            .lock()
+            .expect("statuses")
+            .get_mut("host-a")
+            .expect("host-a")
+            .last_ok_ms = Some(now_ms() - 10 * FRESH_MS as u64);
+        let body = text(get(router(state), "/metrics").await).await;
+        assert!(body.contains("ztop_host_up{host=\"host-a\"} 0\n"), "{body}");
+        assert!(!body.contains("ztop_load_average"), "{body}");
     }
 
     #[tokio::test]

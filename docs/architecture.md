@@ -128,6 +128,7 @@ know (decision 0035).
 | `GET /v1/hosts` | The machines the hub watches, and how fresh each one is | hub |
 | `GET /v1/tokens` | The paired clients | both |
 | `DELETE /v1/tokens/{id}` | Revokes one | both |
+| `GET /metrics` | The latest sample of every machine, in Prometheus's text format and without a protocol number (decision 0091) | both |
 
 A history answer holds at most 24 MiB. Past that, and past `points`, samples
 are left out evenly over the window (decision 0088).
