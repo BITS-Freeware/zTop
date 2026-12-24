@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+name: Release
+
+# Publishes the newest version in CHANGELOG.md once CI has passed on main.
+# A version that already has a tag is left alone, so other pushes do nothing.
+on:
+  workflow_run:
+    # The name of this repository's CI workflow.
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: release
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Publish the newest version
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if ! python3 -I .github/scripts/release_notes.py check; then
+            echo "CHANGELOG.md has no released version yet."
+            exit 0
+          fi
+          tag="v$(python3 -I .github/scripts/release_notes.py version)"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "$tag exists already."
+            exit 0
+          fi
+          highest="$(git tag -l 'v[0-9]*' --sort=-v:refname | head -n 1)"
+          if [ -n "$highest" ] && [ "$(printf '%s\n%s\n' "$highest" "$tag" | sort -V | tail -n 1)" != "$tag" ]; then
+            echo "::error::$tag is older than the newest tag, $highest. Fix CHANGELOG.md."
+            exit 1
+          fi
+          python3 -I .github/scripts/release_notes.py notes > "$RUNNER_TEMP/notes.md"
+          flags=()
+          case "$tag" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$SHA" --title "$tag" \
+            --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+          echo "Published $tag on $SHA." >> "$GITHUB_STEP_SUMMARY"
