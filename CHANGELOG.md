@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Read-only disk images no longer count as full disks: the snaps on Ubuntu, and the simulator and system images on a Mac (decision 0094). A disk alert fired at once on such a machine and never cleared.
 - Temperature labels on Linux follow the sensor's own number. A chip with a gap in its numbering, or with ten or more sensors, showed readings under another sensor's label.
 - The battery of a wireless mouse or keyboard no longer shows as the battery of a Linux desktop that has none.
 - `ztop capture` no longer fails on a Linux laptop whose USB-C power supply has a colon in its name, and it records processes whose name or arguments are not UTF-8.
