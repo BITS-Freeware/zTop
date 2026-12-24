@@ -223,15 +223,14 @@ fn an_agent_is_paired_read_and_controlled() {
     assert_eq!(home.output(&["fingerprint"], "").trim(), pin);
     let stranger = home.failure(&["connect", target, "--tls", "--once"], "");
     assert!(stranger.contains("no saved trust"), "{stranger}");
+    // The code goes in once, even when the agent has no sample to show
+    // yet: offered again it is a wrong guess, and the agent then answers
+    // 429 for a second.
+    let once = ["connect", target, "--tls", "--once"];
+    let first = [&once[..], &["--pin", &pin, "--code", "-"]].concat();
+    home.run(&first, &format!("{code}\n"));
     let paired = wait_for("the first sample", || {
-        let once = ["connect", target, "--tls", "--once"];
-        let first = [&once[..], &["--pin", &pin, "--code", "-"]].concat();
-        let saved = home.run(&once, "");
-        let output = if saved.status.success() {
-            saved
-        } else {
-            home.run(&first, &format!("{code}\n"))
-        };
+        let output = home.run(&once, "");
         output
             .status
             .success()

@@ -9,8 +9,11 @@ Decision 0011 read `GPU Energy` with `IOReportCreateSamples`, passing
 the previous sample as the third argument, because a probe could read a
 value only that way. IOReport has no public documentation. In every
 other caller we found, that argument is null and the difference comes
-from `IOReportCreateSamplesDelta`. We cannot say what the call does with
-an object passed there, or whether the next macOS does the same.
+from `IOReportCreateSamplesDelta`. On an M5 Pro with macOS 27, release 0.2.1
+ended within seconds: the crash was the release of that previous sample,
+whose pointer no longer named an object. Tests that read each source
+alone showed the same, and that GPU utilization and the SMC were sound.
+What the call does with an object passed there is not documented.
 
 The collector also remembered the channel's position from its first
 sample. A sample need not list its channels in the order of the request
