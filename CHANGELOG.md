@@ -11,13 +11,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Metrics for Prometheus.** The agent and the hub answer `GET /metrics`, under the same pairing and token rules as everything else. A hub covers every machine it watches. [docs/prometheus.md](docs/prometheus.md) has the setup and the list of metrics (decision 0091).
 - `/v1/history` on the agent and the hub takes `points=N`, the most samples to send, spread evenly over the window (decision 0088).
+- The Apple Silicon screen counts the Super cores of an M5 Pro and an M6, which it left out (decision 0095).
+- A Mac shows the hottest and the average temperature of its CPU and of its GPU, on every Apple chip (decision 0090). An M5 showed only one temperature before. These replace every earlier Mac temperature reading. Two of those were mislabeled: `Ambient` read 73 °C on a busy M6, and `CPU composite` ran hotter than any CPU sensor.
 
 ### Changed
 
+- The agent takes about half the CPU time it did on a Mac. Temperatures are read every 10 seconds, or every 30 while nobody watches, and GPU watts are the average over 5 seconds (decision 0097).
 - The live Linux collector and `ztop replay` build a sample with the same code (decision 0086), so a replay now shows the shared memory, containers, temperatures, fans, and battery that `ztop capture` recorded.
 
 ### Fixed
 
+- **`ztop` and `ztop agent` 0.2.1 could still end within seconds on macOS 27**, seen on an M5 Pro. The GPU's power is now read the way other tools read it (decision 0089).
 - Temperature labels on Linux follow the sensor's own number. A chip with a gap in its numbering, or with ten or more sensors, showed readings under another sensor's label.
 - The battery of a wireless mouse or keyboard no longer shows as the battery of a Linux desktop that has none.
 - `ztop capture` no longer fails on a Linux laptop whose USB-C power supply has a colon in its name, and it records processes whose name or arguments are not UTF-8.

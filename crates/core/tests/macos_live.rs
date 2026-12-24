@@ -139,6 +139,18 @@ mod live {
         }
     }
 
+    /// Regression: 0.2.1 ended with a bad `CFRelease` a few samples into
+    /// a run, which a test of two samples did not reach.
+    #[test]
+    fn a_collector_survives_many_samples() {
+        let mut collector = MacOsCollector::default();
+        for _ in 0..20 {
+            let sample = collector.sample().expect("a sample");
+            assert!(!sample.cpu.cores.is_empty());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
     /// While nobody reads the process list the agent asks for it every
     /// few seconds; in between, samples repeat the last one.
     #[test]

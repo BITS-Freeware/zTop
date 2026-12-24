@@ -174,9 +174,9 @@ Check an item only when it works and a test or a recorded check shows it. Add th
 
 ## asitop: Apple Silicon (macOS)
 
-- [x] Chip name, and E-core and P-core counts (counts gated on the documented
-      perflevel names; degrade to unavailable when a machine names them otherwise —
-      decision 0013)
+- [x] Chip name, and E-core, P-core, and Super core counts (each counted under
+      its own perflevel name; unavailable when a machine names them otherwise;
+      decisions 0013 and 0095)
 - [x] E-cluster and P-cluster utilization and frequency — utilization YES (per-core
       meters cover every logical core including the clusters, 7ab); cluster *frequency*
       and aggregated cluster utilization counters stay unavailable unprivileged

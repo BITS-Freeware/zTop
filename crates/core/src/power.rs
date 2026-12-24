@@ -8,6 +8,8 @@
 //! and similar. The math here is pure, so tests run on every platform,
 //! while the sources live in the platform collectors.
 
+use crate::model::{Metric, TempSensor, Unit};
+
 /// A little-endian 32-bit float, as SMC stores `flt ` values.
 pub fn f32_le4(bytes: &[u8]) -> Option<f32> {
     let word: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
@@ -65,6 +67,63 @@ mod tests {
     }
 
     #[test]
+    fn smc_keys_fall_into_their_groups() {
+        assert_eq!(TempGroup::of("Tp0a"), Some(TempGroup::Cpu));
+        assert_eq!(TempGroup::of("Te07"), Some(TempGroup::Cpu));
+        assert_eq!(TempGroup::of("Tg1c"), Some(TempGroup::Gpu));
+        // The case of the second letter tells unrelated keys apart, and
+        // a key whose meaning is not known stays out.
+        for key in ["TPD0", "TG0D", "Tm0a", "TCMb", "PSTR", "T", ""] {
+            assert_eq!(TempGroup::of(key), None, "{key}");
+        }
+    }
+
+    #[test]
+    fn a_group_reads_as_its_hottest_and_its_average() {
+        use TempGroup::{Cpu, Gpu};
+        let read = |readings: &[(TempGroup, f64)]| -> Vec<(String, f64)> {
+            group_temps(readings)
+                .into_iter()
+                .map(|sensor| (sensor.label, sensor.celsius.value))
+                .collect()
+        };
+        // The zero and the 4,000 are no temperatures of a running chip.
+        let both = [
+            (Cpu, 60.0),
+            (Gpu, 80.0),
+            (Cpu, 70.0),
+            (Cpu, 0.0),
+            (Gpu, 4_000.0),
+        ];
+        let expected = [
+            ("CPU hottest", 70.0),
+            ("GPU hottest", 80.0),
+            ("CPU average", 65.0),
+            ("GPU average", 80.0),
+        ];
+        assert_eq!(
+            read(&both),
+            expected.map(|(label, c)| (label.to_string(), c))
+        );
+        // A Mac without one of the groups has no line for it.
+        assert_eq!(read(&[(Cpu, 50.0)]).len(), 2);
+        assert!(read(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_kept_value_follows_a_changed_interval() {
+        let second = std::time::Duration::from_secs(1);
+        let start = std::time::Instant::now();
+        let mut kept = Every::new(10 * second);
+        assert_eq!(kept.get(start, || 1), 1);
+        assert_eq!(kept.get(start + 9 * second, || 2), 1);
+        kept.set_every(30 * second);
+        assert_eq!(kept.get(start + 29 * second, || 3), 1);
+        kept.set_every(10 * second);
+        assert_eq!(kept.get(start + 29 * second, || 4), 4);
+    }
+
+    #[test]
     fn energy_delta_becomes_watts() {
         // 34,769,592,692 nanjoules over ~4 s is the measured Metal-load
         // GPU power from the probe (decision 0011).
@@ -101,6 +160,63 @@ mod tests {
     }
 }
 
+/// What a Mac's SMC temperature keys measure, as far as their names say.
+///
+/// Apple documents none of them. On every Apple chip the `Tp` keys, and
+/// `Te` where there are any, follow the CPU, and the `Tg` keys the GPU;
+/// what follows the prefix differs from chip to chip (decision 0090).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TempGroup {
+    Cpu,
+    Gpu,
+}
+
+impl TempGroup {
+    /// The group of a key, `None` for one whose meaning is not known.
+    pub fn of(key: &str) -> Option<Self> {
+        match key.get(..2)? {
+            "Tp" | "Te" => Some(Self::Cpu),
+            "Tg" => Some(Self::Gpu),
+            _ => None,
+        }
+    }
+}
+
+/// The hottest and the average reading of each group that has any, the
+/// hottest first: a one-line summary shows only the first few.
+///
+/// A sensor whose part is switched off reads zero or near it, so only
+/// what a running chip can have counts.
+pub fn group_temps(readings: &[(TempGroup, f64)]) -> Vec<TempSensor> {
+    let of = |group: TempGroup| -> Vec<f64> {
+        readings
+            .iter()
+            .filter(|(of, celsius)| *of == group && (5.0..=150.0).contains(celsius))
+            .map(|(_, celsius)| *celsius)
+            .collect()
+    };
+    let sensor = |label: &str, celsius: Option<f64>| {
+        celsius.map(|celsius| TempSensor {
+            label: label.to_string(),
+            celsius: Metric::available(celsius, Unit::Celsius),
+        })
+    };
+    let hottest = |values: &[f64]| values.iter().copied().reduce(f64::max);
+    let average = |values: &[f64]| {
+        (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64)
+    };
+    let (cpu, gpu) = (of(TempGroup::Cpu), of(TempGroup::Gpu));
+    [
+        sensor("CPU hottest", hottest(&cpu)),
+        sensor("GPU hottest", hottest(&gpu)),
+        sensor("CPU average", average(&cpu)),
+        sensor("GPU average", average(&gpu)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 /// How long a thermal-pressure reading stays fresh. Pressure changes
 /// over tens of seconds, so asking `pmset` on every sample (every two
 /// seconds) only spends a process spawn each time.
@@ -116,6 +232,11 @@ pub struct Every<T> {
 impl<T: Clone> Every<T> {
     pub fn new(every: std::time::Duration) -> Self {
         Self { every, last: None }
+    }
+
+    /// Keep values for this long from now on, the kept one included.
+    pub fn set_every(&mut self, every: std::time::Duration) {
+        self.every = every;
     }
 
     /// The kept value while it is fresh; otherwise `read` runs once and

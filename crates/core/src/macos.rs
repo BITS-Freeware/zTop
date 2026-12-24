@@ -549,14 +549,16 @@ pub struct ChipTopology {
     pub(crate) chip_name: Option<String>,
     pub(crate) e_cores: Option<u64>,
     pub(crate) p_cores: Option<u64>,
+    pub(crate) s_cores: Option<u64>,
 }
 
 /// Classify perflevel sysctl values into chip name and core-type counts.
 ///
-/// Real Apple Silicon reports `hw.perflevel0.name` = "Performance" and
-/// `hw.perflevel1.name` = "Efficiency"; a level is only counted when its
-/// name says so, so a VM advertising other names ("Super") contributes
-/// nothing instead of a wrong count. A non-Apple brand leaves the chip
+/// Most Apple Silicon reports `hw.perflevel0.name` = "Performance" and
+/// `hw.perflevel1.name` = "Efficiency"; an M5 Pro reports "Super" and
+/// "Performance", and an M6 all three (decision 0095). A level is only counted under its own
+/// name, so a name nobody has seen yet contributes nothing instead of a
+/// wrong count. A non-Apple brand leaves the chip
 /// name unset — Intel Macs get no Apple Silicon data at all.
 #[cfg(any(target_os = "macos", test))]
 pub fn parse_chip_topology(brand: Option<&str>, levels: &[(&str, u64)]) -> ChipTopology {
@@ -565,17 +567,21 @@ pub fn parse_chip_topology(brand: Option<&str>, levels: &[(&str, u64)]) -> ChipT
         .map(|name| name.to_string());
     let mut e_cores = None;
     let mut p_cores = None;
+    let mut s_cores = None;
     for (name, count) in levels {
         if name.contains("Performance") {
             p_cores = Some(*count);
         } else if name.contains("Efficiency") {
             e_cores = Some(*count);
+        } else if name.contains("Super") {
+            s_cores = Some(*count);
         }
     }
     ChipTopology {
         chip_name,
         e_cores,
         p_cores,
+        s_cores,
     }
 }
 
@@ -598,16 +604,17 @@ pub(crate) fn apple_silicon_topology() -> AppleSilicon {
         .map(|(name, count)| (name.as_str(), *count))
         .collect();
     let topology = parse_chip_topology(brand.as_deref(), &borrowed);
+    let cores = |count: Option<u64>| {
+        count.map_or_else(
+            || Metric::unavailable(Unit::Count),
+            |count| Metric::available(count as f64, Unit::Count),
+        )
+    };
     AppleSilicon {
         chip_name: topology.chip_name,
-        e_core_count: topology.e_cores.map_or_else(
-            || Metric::unavailable(Unit::Count),
-            |count| Metric::available(count as f64, Unit::Count),
-        ),
-        p_core_count: topology.p_cores.map_or_else(
-            || Metric::unavailable(Unit::Count),
-            |count| Metric::available(count as f64, Unit::Count),
-        ),
+        e_core_count: cores(topology.e_cores),
+        p_core_count: cores(topology.p_cores),
+        s_core_count: cores(topology.s_cores),
         ..AppleSilicon::default()
     }
 }
@@ -628,13 +635,28 @@ mod chip_topology_tests {
     }
 
     #[test]
+    fn super_cores_are_counted_apart_from_performance_cores() {
+        // As an M5 Pro reports them.
+        let levels = [("Super", 6), ("Performance", 12)];
+        let topology = parse_chip_topology(Some("Apple M5 Pro"), &levels);
+        assert_eq!(topology.s_cores, Some(6));
+        assert_eq!(topology.p_cores, Some(12));
+        assert_eq!(topology.e_cores, None);
+        // As an M6 does.
+        let levels = [("Super", 2), ("Performance", 4), ("Efficiency", 6)];
+        let topology = parse_chip_topology(Some("Apple M6"), &levels);
+        assert_eq!(topology.s_cores, Some(2));
+        assert_eq!(topology.p_cores, Some(4));
+        assert_eq!(topology.e_cores, Some(6));
+    }
+
+    #[test]
     fn unknown_level_names_contribute_nothing() {
-        // A VM may advertise names that are neither Performance nor
-        // Efficiency; counting them would be a lie.
-        let topology = parse_chip_topology(Some("Apple M6"), &[("Super", 2), ("Performance", 4)]);
+        let topology = parse_chip_topology(Some("Apple M6"), &[("Other", 2), ("Performance", 4)]);
         assert_eq!(topology.chip_name.as_deref(), Some("Apple M6"));
         assert_eq!(topology.p_cores, Some(4));
         assert_eq!(topology.e_cores, None);
+        assert_eq!(topology.s_cores, None);
     }
 
     #[test]

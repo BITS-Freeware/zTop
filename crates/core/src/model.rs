@@ -597,6 +597,11 @@ pub struct AppleSilicon {
     pub e_core_count: Metric,
     /// Number of P-cores.  Unavailable on non-Apple Silicon.
     pub p_core_count: Metric,
+    /// Number of the cores that newer chips, such as the M5 Pro and the
+    /// M6, call "Super", which are not among their P-cores.  Unavailable
+    /// on a chip without them, and from an agent older than the field.
+    #[serde(default)]
+    pub s_core_count: Metric,
     /// E-cluster busy percent over the sample interval.
     pub e_cluster_busy_percent: Metric,
     /// E-cluster frequency in MHz.  Unavailable unprivileged.
@@ -775,6 +780,7 @@ mod tests {
                 chip_name: Some("Apple M3 Pro".into()),
                 e_core_count: Metric::available(4.0, Unit::Count),
                 p_core_count: Metric::available(2.0, Unit::Count),
+                s_core_count: Metric::available(6.0, Unit::Count),
                 e_cluster_busy_percent: Metric::available(25.0, Unit::Percent),
                 e_cluster_frequency_mhz: Metric::unavailable(Unit::Hertz),
                 p_cluster_busy_percent: Metric::available(60.0, Unit::Percent),
@@ -799,6 +805,15 @@ mod tests {
         let json = serde_json::to_string(&sample).expect("serialize");
         let back: Sample = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(back, sample);
+    }
+
+    #[test]
+    fn an_agent_without_the_super_core_count_is_still_read() {
+        let mut old = serde_json::to_value(AppleSilicon::default()).expect("serialize");
+        let fields = old.as_object_mut().expect("an object");
+        assert!(fields.remove("s_core_count").is_some());
+        let read: AppleSilicon = serde_json::from_value(old).expect("deserialize");
+        assert_eq!(read, AppleSilicon::default());
     }
 
     #[test]
@@ -830,6 +845,7 @@ mod tests {
         assert!(asil.chip_name.is_none());
         assert!(!asil.e_core_count.available);
         assert!(!asil.p_core_count.available);
+        assert!(!asil.s_core_count.available);
         assert!(!asil.e_cluster_busy_percent.available);
         assert!(!asil.e_cluster_frequency_mhz.available);
         assert!(!asil.p_cluster_busy_percent.available);

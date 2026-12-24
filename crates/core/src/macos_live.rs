@@ -14,7 +14,7 @@ use crate::collector::{CollectError, Collector};
 use crate::macos::{core_times, parse_hostinfo, parse_processes, sample_from_parts};
 use crate::macos_io;
 use crate::macos_power::MacOsPower;
-use crate::model::{CpuRates, CpuTimes, Metric, Process, Sample};
+use crate::model::{AppleSilicon, CpuRates, CpuTimes, Metric, Process, Sample};
 
 /// Reads the live macOS host through Mach, libproc and sysctl.
 ///
@@ -31,9 +31,22 @@ pub struct MacOsCollector {
     scan: Option<Scan>,
     /// How old the last scan may be before a sample scans again.
     process_every: Duration,
-    hostname: Option<String>,
+    fixed: Option<Fixed>,
+    /// Executable paths, kept between process scans.
+    paths: crate::capture_macos::PathCache,
     drivers: macos_io::DiskDrivers,
     power: MacOsPower,
+}
+
+/// What a sample says that cannot change while the host runs.
+#[derive(Debug, Clone)]
+struct Fixed {
+    hostname: String,
+    /// The kernel's name and release, empty when it does not say.
+    system: String,
+    memsize: u64,
+    /// The chip's name and its kinds of core.
+    silicon: AppleSilicon,
 }
 
 /// One process scan: when it ran, what the next scan's rates start from,
@@ -62,6 +75,7 @@ struct Prev {
 impl Collector for MacOsCollector {
     fn want_processes_every(&mut self, interval: Duration) {
         self.process_every = interval;
+        self.power.watched(interval.is_zero());
     }
 
     fn sample(&mut self) -> Result<Sample, CollectError> {
@@ -89,14 +103,9 @@ impl Collector for MacOsCollector {
         let procs = if repeated.is_some() {
             Vec::new()
         } else {
-            parse_processes(&crate::capture_macos::processes_text())
+            parse_processes(&crate::capture_macos::processes_text(&mut self.paths))
         };
-        let memsize =
-            crate::capture_macos::sysctl_u64("hw.memsize").ok_or(CollectError::Unavailable {
-                origin: "sysctl-hw_memsize",
-                what: "total memory",
-            })?;
-        let hostname = self.hostname();
+        let fixed = self.fixed()?;
         let cores = core_times(&host.cores);
 
         let (cpu_busy, cpu_states) = match (self.prev.as_ref(), interval_secs) {
@@ -139,19 +148,12 @@ impl Collector for MacOsCollector {
             cpu_by_pid.insert(proc.pid, percent);
         }
 
-        let system = match (
-            crate::capture_macos::sysctl_text("kern.ostype"),
-            crate::capture_macos::sysctl_text("kern.osrelease"),
-        ) {
-            (Some(ostype), Some(release)) => format!("{ostype} {release}"),
-            _ => String::new(),
-        };
         let mut sample = sample_from_parts(
             host,
             procs,
-            memsize,
-            &hostname,
-            &system,
+            fixed.memsize,
+            &fixed.hostname,
+            &fixed.system,
             timestamp_ms,
             CpuRates {
                 busy_percent: cpu_busy,
@@ -162,10 +164,9 @@ impl Collector for MacOsCollector {
             origin: source.origin,
             what: source.what,
         })?;
-        // Chip identity and core-type counts come straight from sysctls;
-        // the power collector fills current/average/peak power and the
+        // On top of the chip's identity and core counts, the power collector fills current/average/peak power and the
         // history window on top.
-        let mut silicon = crate::macos::apple_silicon_topology();
+        let mut silicon = fixed.silicon;
         self.power
             .sample(&mut sample.sensors, &mut silicon, timestamp_ms);
         sample.apple_silicon = silicon;
@@ -236,14 +237,26 @@ impl MacOsCollector {
         scan.kept.clone()
     }
 
-    /// The hostname, read once from `kern.hostname` and cached.
-    fn hostname(&mut self) -> String {
-        if let Some(name) = &self.hostname {
-            return name.clone();
+    /// What cannot change, read with the first sample.
+    fn fixed(&mut self) -> Result<Fixed, CollectError> {
+        use crate::capture_macos::{sysctl_text, sysctl_u64};
+        if let Some(fixed) = &self.fixed {
+            return Ok(fixed.clone());
         }
-        let name = crate::capture_macos::sysctl_text("kern.hostname")
-            .unwrap_or_else(|| "unknown".to_string());
-        self.hostname = Some(name.clone());
-        name
+        let system = match (sysctl_text("kern.ostype"), sysctl_text("kern.osrelease")) {
+            (Some(ostype), Some(release)) => format!("{ostype} {release}"),
+            _ => String::new(),
+        };
+        let fixed = Fixed {
+            hostname: sysctl_text("kern.hostname").unwrap_or_else(|| "unknown".to_string()),
+            system,
+            memsize: sysctl_u64("hw.memsize").ok_or(CollectError::Unavailable {
+                origin: "sysctl-hw_memsize",
+                what: "total memory",
+            })?,
+            silicon: crate::macos::apple_silicon_topology(),
+        };
+        self.fixed = Some(fixed.clone());
+        Ok(fixed)
     }
 }
