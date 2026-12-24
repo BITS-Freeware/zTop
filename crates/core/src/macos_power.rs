@@ -11,7 +11,7 @@
 use crate::model::*;
 use crate::power::{self, TempGroup};
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ── CoreFoundation opaque types ──────────────────────────────────────
 type CFAllocatorRef = *const std::os::raw::c_void;
@@ -452,9 +452,11 @@ impl SmcConn {
 }
 
 // ── SMC sensors ──────────────────────────────────────────────────────
-/// How long the grouped temperatures stay fresh. An M5 Pro has 65 of
-/// these sensors, and each one read is a call to the SMC.
-const GROUPS_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the grouped temperatures stay fresh while somebody watches,
+/// and while nobody does. An M5 Pro has 65 of these sensors, and each one
+/// read is a call to the SMC (decision 0097).
+const GROUPS_EVERY: Duration = Duration::from_secs(10);
+const IDLE_GROUPS_EVERY: Duration = Duration::from_secs(30);
 
 /// The temperatures, fans, and system power the SMC reports.
 #[derive(Debug)]
@@ -463,6 +465,8 @@ struct SmcSensors {
     /// The keys of the temperature groups, found once.
     groups: Vec<(TempGroup, String)>,
     group_temps: power::Every<Vec<TempSensor>>,
+    /// The fan's highest speed, which never changes.
+    fan_max: Option<f64>,
 }
 
 impl SmcSensors {
@@ -470,6 +474,7 @@ impl SmcSensors {
         let mut smc = SmcConn::new()?;
         Some(Self {
             groups: smc.find_groups(),
+            fan_max: smc.read_key("F0Mx"),
             smc,
             group_temps: power::Every::new(GROUPS_EVERY),
         })
@@ -480,6 +485,7 @@ impl SmcSensors {
             smc,
             groups,
             group_temps,
+            fan_max,
         } = self;
         // Temperatures of the CPU and the GPU (decision 0090).
         sensors.temps.extend(group_temps.get(Instant::now(), || {
@@ -491,9 +497,12 @@ impl SmcSensors {
         }));
 
         // Fans
-        let fan_keys = [("F0Ac", "Fan 0 current"), ("F0Mx", "Fan 0 max")];
-        for (key, label) in &fan_keys {
-            if let Some(value) = smc.read_key(key) {
+        let fans = [
+            (smc.read_key("F0Ac"), "Fan 0 current"),
+            (*fan_max, "Fan 0 max"),
+        ];
+        for (value, label) in fans {
+            if let Some(value) = value {
                 sensors.fans.push(Fan {
                     label: label.to_string(),
                     rpm: Metric::available(value, Unit::RevolutionsPerMinute),
@@ -509,6 +518,14 @@ impl SmcSensors {
 }
 
 // ── GPU Energy from IOReport ─────────────────────────────────────────
+/// How far apart two samples of the energy counters are: each one takes
+/// about a millisecond (decision 0097). The watts are the average over
+/// that time, and stand until the next pair.
+const ENERGY_EVERY: Duration = Duration::from_secs(5);
+/// The shortest first window: the counter moves in steps, so a shorter
+/// one can read far above the real draw.
+const FIRST_WINDOW: Duration = Duration::from_millis(500);
+
 // A subscription to the "Energy Model" group is sampled once per refresh,
 // and `IOReportCreateSamplesDelta` gives what each channel counted since
 // the sample before (decision 0089). The delta carries its own channel
@@ -518,7 +535,8 @@ impl SmcSensors {
 struct GpuEnergy {
     previous: Owned,
     previous_at: Instant,
-    primed: bool,
+    /// The watts over the last window, `None` before the first one ends.
+    watts: Option<f64>,
     subscription: Owned,
     /// The channels the subscription settled on, which samples take.
     subscribed: Owned,
@@ -548,7 +566,7 @@ impl GpuEnergy {
         Some(GpuEnergy {
             previous,
             previous_at: Instant::now(),
-            primed: false,
+            watts: None,
             subscription,
             subscribed,
         })
@@ -589,9 +607,18 @@ impl GpuEnergy {
         }
     }
 
-    /// Watts over the window since the previous sample. The first call
-    /// only primes the baseline (no rate yet), mirroring the CPU-rate
-    /// contract of the live collector.
+    /// The draw as of now: the average over the last window. A new window
+    /// closes every [`ENERGY_EVERY`]; the first one is as short as the
+    /// time between two samples, so a reading is there early.
+    fn watts(&mut self) -> Option<f64> {
+        let open_for = self.previous_at.elapsed();
+        if open_for >= ENERGY_EVERY || (self.watts.is_none() && open_for >= FIRST_WINDOW) {
+            self.watts = self.sample();
+        }
+        self.watts
+    }
+
+    /// Watts over the window since the previous sample, which this ends.
     fn sample(&mut self) -> Option<f64> {
         let current = Self::read(&self.subscription, &self.subscribed)?;
         let now = Instant::now();
@@ -606,9 +633,6 @@ impl GpuEnergy {
         let elapsed = now.duration_since(self.previous_at).as_secs_f64();
         self.previous = current;
         self.previous_at = now;
-        if !std::mem::replace(&mut self.primed, true) {
-            return None;
-        }
         // A channel that cannot be read answers with a negative number,
         // which the conversion refuses.
         power::watts_from_energy_delta(Self::gpu_energy(&delta?)?, elapsed)
@@ -745,6 +769,18 @@ impl MacOsPower {
         }
     }
 
+    /// Whether somebody reads the samples: the temperatures are read less
+    /// often while nobody does.
+    pub fn watched(&mut self, watched: bool) {
+        if let Some(smc) = &mut self.smc {
+            smc.group_temps.set_every(if watched {
+                GROUPS_EVERY
+            } else {
+                IDLE_GROUPS_EVERY
+            });
+        }
+    }
+
     /// Read all power-related sensors. Fills Sensors fields in-place,
     /// plus the Apple Silicon power metrics (current/average/peak and
     /// the history window). Never fails the whole sample — missing
@@ -757,7 +793,7 @@ impl MacOsPower {
 
         // GPU energy (delta-based, first sample is unavailable)
         if let Some(ref mut gpu) = self.gpu
-            && let Some(watts) = gpu.sample()
+            && let Some(watts) = gpu.watts()
         {
             sensors.gpu_watts = Metric::available(watts, Unit::Watts);
         }
@@ -895,6 +931,26 @@ mod tests {
                 assert!(watts.is_finite() && watts >= 0.0, "{watts} W");
             }
         });
+    }
+
+    /// The watts stand between two windows, so a sampler that asks every
+    /// second pays for the counters every fifth time.
+    #[test]
+    fn gpu_watts_stand_until_the_next_window() {
+        let Some(mut gpu) = GpuEnergy::new() else {
+            return;
+        };
+        assert_eq!(gpu.watts(), None, "the first window is still open");
+        std::thread::sleep(FIRST_WINDOW);
+        let Some(first) = gpu.watts() else {
+            return;
+        };
+        let closed = gpu.previous_at;
+        assert_eq!(gpu.watts(), Some(first));
+        assert_eq!(gpu.previous_at, closed);
+        gpu.previous_at = closed - ENERGY_EVERY;
+        gpu.watts();
+        assert!(gpu.previous_at > closed);
     }
 
     #[test]

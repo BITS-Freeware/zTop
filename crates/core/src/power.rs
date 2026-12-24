@@ -111,6 +111,19 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_value_follows_a_changed_interval() {
+        let second = std::time::Duration::from_secs(1);
+        let start = std::time::Instant::now();
+        let mut kept = Every::new(10 * second);
+        assert_eq!(kept.get(start, || 1), 1);
+        assert_eq!(kept.get(start + 9 * second, || 2), 1);
+        kept.set_every(30 * second);
+        assert_eq!(kept.get(start + 29 * second, || 3), 1);
+        kept.set_every(10 * second);
+        assert_eq!(kept.get(start + 29 * second, || 4), 4);
+    }
+
+    #[test]
     fn energy_delta_becomes_watts() {
         // 34,769,592,692 nanjoules over ~4 s is the measured Metal-load
         // GPU power from the probe (decision 0011).
@@ -219,6 +232,11 @@ pub struct Every<T> {
 impl<T: Clone> Every<T> {
     pub fn new(every: std::time::Duration) -> Self {
         Self { every, last: None }
+    }
+
+    /// Keep values for this long from now on, the kept one included.
+    pub fn set_every(&mut self, every: std::time::Duration) {
+        self.every = every;
     }
 
     /// The kept value while it is fresh; otherwise `read` runs once and
