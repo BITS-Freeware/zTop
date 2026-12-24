@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- The Homebrew formula builds v0.3.0.
+
 ### Fixed
 
 - Read-only disk images no longer count as full disks: the snaps on Ubuntu, and the simulator and system images on a Mac (decision 0094). A disk alert fired at once on such a machine and never cleared.
