@@ -4,10 +4,8 @@ What comes next, and what is built. [STATUS.md](STATUS.md) says where the work s
 
 ## Next
 
-- **A release** with the work since 0.2.1; [CHANGELOG.md](CHANGELOG.md) lists it.
 - **The Arch User Repository.** The first upload of `ztop-monitor` and `ztop-desktop`, prepared by `packaging/arch/prepare-aur.sh`. It waits on the AUR, which is not accepting new accounts.
 - **Recorded runs on real hardware.** zTop for Linux on a machine with temperature sensors and fans, and the agent's budget over a full hour on a busy macOS and a busy Linux host.
-- **Sensors on newer Apple chips.** The SMC's key names change with each generation, so each new chip needs its own list.
 
 ## Later Candidates
 

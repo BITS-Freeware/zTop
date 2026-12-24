@@ -15,7 +15,7 @@ rust-version = "1.94"
 publish = false
 
 [workspace.dependencies]
-ztop-core = { path = "../crates/core", version = "0.2.1" }
+ztop-core = { path = "../crates/core", version = "0.3.0" }
 serde = { version = "1", features = ["derive"] }
 # At least 1.0.157: earlier releases carry RUSTSEC-2026-0649, -0650,
 # and -0659, so a fresh resolve (cargo install without --locked) must
