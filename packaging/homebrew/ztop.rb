@@ -18,9 +18,9 @@ class Ztop < Formula
   desc "A lightweight system monitor for macOS and Linux"
   homepage "https://github.com/BITS-Freeware/zTop"
   url "https://github.com/BITS-Freeware/zTop.git",
-      tag:      "v0.2.0",
-      revision: "5c2a614c2262c15648dd7d3eb6a176dfbe9e1719"
-  version "0.2.0"
+      tag:      "v0.3.0",
+      revision: "175f93d0e455db608a35df6509a730803ff40f0e"
+  version "0.3.0"
   license any_of: ["MIT", "Apache-2.0"]
 
   depends_on "rust" => :build
