@@ -12,7 +12,7 @@ On Debian, Ubuntu or Raspberry Pi OS (64-bit), install `ztop` with:
 
 It adds zTop's signed apt repository, so `sudo apt upgrade` keeps it current. On Arch Linux and Omarchy, build the `ztop-monitor` package with makepkg ([packaging/arch](packaging/arch/README.md)). On a Mac, use the Homebrew formula in [packaging](packaging/README.md).
 
-Status: 0.2, an early release. [DESIGN.md](DESIGN.md) says what zTop sets out to do, [docs/architecture.md](docs/architecture.md) how the code does it, [ROADMAP.md](ROADMAP.md) what comes next, and [STATUS.md](STATUS.md) where work stands.
+Status: 0.3, an early release. [DESIGN.md](DESIGN.md) says what zTop sets out to do, [docs/architecture.md](docs/architecture.md) how the code does it, [ROADMAP.md](ROADMAP.md) what comes next, and [STATUS.md](STATUS.md) where work stands.
 
 ## License
 
