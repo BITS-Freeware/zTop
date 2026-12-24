@@ -556,7 +556,7 @@ pub struct ChipTopology {
 ///
 /// Most Apple Silicon reports `hw.perflevel0.name` = "Performance" and
 /// `hw.perflevel1.name` = "Efficiency"; an M5 Pro reports "Super" and
-/// "Performance" (decision 0095). A level is only counted under its own
+/// "Performance", and an M6 all three (decision 0095). A level is only counted under its own
 /// name, so a name nobody has seen yet contributes nothing instead of a
 /// wrong count. A non-Apple brand leaves the chip
 /// name unset — Intel Macs get no Apple Silicon data at all.
@@ -642,6 +642,12 @@ mod chip_topology_tests {
         assert_eq!(topology.s_cores, Some(6));
         assert_eq!(topology.p_cores, Some(12));
         assert_eq!(topology.e_cores, None);
+        // As an M6 does.
+        let levels = [("Super", 2), ("Performance", 4), ("Efficiency", 6)];
+        let topology = parse_chip_topology(Some("Apple M6"), &levels);
+        assert_eq!(topology.s_cores, Some(2));
+        assert_eq!(topology.p_cores, Some(4));
+        assert_eq!(topology.e_cores, Some(6));
     }
 
     #[test]

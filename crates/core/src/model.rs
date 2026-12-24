@@ -597,9 +597,9 @@ pub struct AppleSilicon {
     pub e_core_count: Metric,
     /// Number of P-cores.  Unavailable on non-Apple Silicon.
     pub p_core_count: Metric,
-    /// Number of the cores that an M5 Pro calls "Super", which are not
-    /// among its P-cores.  Unavailable on every other chip, and from an
-    /// agent older than the field.
+    /// Number of the cores that newer chips, such as the M5 Pro and the
+    /// M6, call "Super", which are not among their P-cores.  Unavailable
+    /// on a chip without them, and from an agent older than the field.
     #[serde(default)]
     pub s_core_count: Metric,
     /// E-cluster busy percent over the sample interval.
