@@ -3,9 +3,8 @@
 //!
 //! Sources (decision 0011):
 //! - GPU watts: `GPU Energy` channel from IOReport "Energy Model" group.
-//! - SMC temperatures: TCMb (CPU composite), every Tp and Te key (CPU)
-//!   and Tg key (GPU) as a hottest and an average, Ta0P (ambient)
-//!   (decision 0090).
+//! - SMC temperatures: every Tp and Te key (CPU) and Tg key (GPU), as a
+//!   hottest and an average (decision 0090).
 //! - SMC fans: F0Ac (current RPM), F0Mx (max RPM).
 //! - System power: PSTR (whole-system draw).
 
@@ -482,24 +481,14 @@ impl SmcSensors {
             groups,
             group_temps,
         } = self;
-        // Temperatures: one reading for the whole CPU, the groups, and
-        // the ambient sensor of the Macs that have one (decision 0090).
-        let single = |smc: &mut SmcConn, key: &str, label: &str| {
-            smc.read_key(key).map(|value| TempSensor {
-                label: label.to_string(),
-                celsius: Metric::available(value, Unit::Celsius),
-            })
-        };
-        let temps = &mut sensors.temps;
-        temps.extend(single(smc, "TCMb", "CPU composite"));
-        temps.extend(group_temps.get(Instant::now(), || {
+        // Temperatures of the CPU and the GPU (decision 0090).
+        sensors.temps.extend(group_temps.get(Instant::now(), || {
             let readings: Vec<(TempGroup, f64)> = groups
                 .iter()
                 .filter_map(|(group, key)| Some((*group, smc.read_key(key)?)))
                 .collect();
             power::group_temps(&readings)
         }));
-        temps.extend(single(smc, "Ta0P", "Ambient"));
 
         // Fans
         let fan_keys = [("F0Ac", "Fan 0 current"), ("F0Mx", "Fan 0 max")];

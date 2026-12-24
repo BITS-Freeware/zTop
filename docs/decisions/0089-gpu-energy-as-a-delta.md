@@ -13,7 +13,9 @@ from `IOReportCreateSamplesDelta`. On an M5 Pro with macOS 27, release 0.2.1
 ended within seconds: the crash was the release of that previous sample,
 whose pointer no longer named an object. Tests that read each source
 alone showed the same, and that GPU utilization and the SMC were sound.
-What the call does with an object passed there is not documented.
+An M6 with macOS 27.3 crashed the same way, and stayed up with
+the change below. What the call does with an object passed there is not
+documented.
 
 The collector also remembered the channel's position from its first
 sample. A sample need not list its channels in the order of the request

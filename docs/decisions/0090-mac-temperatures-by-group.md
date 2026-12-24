@@ -14,7 +14,7 @@ Apple documents none of these keys. Two open-source monitors, macmon and
 Stats, both take the `Tp` and `Te` keys as the CPU and the `Tg` keys as
 the GPU on every Apple chip, and readings from an M5 Pro agree: it has
 one `Tp0` key for each of its 18 cores, and the `Tg` keys were the
-hottest group under a GPU load. What the characters after the prefix
+hottest group on average under a GPU load. What the characters after the prefix
 mean differs from chip to chip.
 
 ## Decision
@@ -22,14 +22,18 @@ mean differs from chip to chip.
 - On Apple silicon the collector asks the SMC once, at start, for the
   names of all its keys and keeps the `Tp`, `Te`, and `Tg` ones.
 - It reports four readings from them: the hottest and the average of the
-  CPU, and of the GPU. `CPU composite` (`TCMb`) and `Ambient` (`Ta0P`)
-  stay, on the Macs that have them.
+  CPU, and of the GPU.
 - These sensors are read at most every five seconds, and the samples in
   between repeat the reading.
 - A reading outside 5 to 150 °C is left out: a part that is switched off
   reads zero.
 - A key whose meaning is not known is not shown. That includes the `Tm`
-  keys: they may be the memory, but nothing we have confirms it.
+  keys, which may be the memory, and two keys shown until now:
+  - `Ta0P`, shown as `Ambient`, read 73 °C on a busy M6. That is not the
+    air around the Mac.
+  - `TCMb`, shown as `CPU composite`, read 110 °C on an M5 Pro under a
+    GPU load, 8 °C above its hottest CPU key, and 103 °C on an M6 whose
+    hottest CPU key read 95 °C.
 
 ## Alternatives
 
@@ -42,7 +46,8 @@ mean differs from chip to chip.
 
 - A new chip works without a change, as long as Apple keeps the
   prefixes.
-- The labels `CPU die 7`, `CPU die 8`, `CPU die 9`, `CPU die i`, and
-  `GPU` are gone from the Macs that had them.
-- No Intel Mac gets the grouped readings: there the same prefixes name
-  other parts.
+- The labels `CPU composite`, `Ambient`, `CPU die 7`, `CPU die 8`,
+  `CPU die 9`, `CPU die i`, and `GPU` are gone from the Macs that had
+  them.
+- An Intel Mac shows no temperatures: there the same prefixes name other
+  parts.

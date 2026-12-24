@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `/v1/history` on the agent and the hub takes `points=N`, the most samples to send, spread evenly over the window (decision 0088).
-- A Mac shows the hottest and the average temperature of its CPU and of its GPU, on every Apple chip (decision 0090). An M5 showed only one temperature before. These replace the `CPU die` and `GPU` readings that some older chips had.
+- A Mac shows the hottest and the average temperature of its CPU and of its GPU, on every Apple chip (decision 0090). An M5 showed only one temperature before. These replace every earlier Mac temperature reading. Two of those were mislabeled: `Ambient` read 73 °C on a busy M6, and `CPU composite` ran hotter than any CPU sensor.
 
 ### Changed
 
