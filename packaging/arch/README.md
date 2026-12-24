@@ -14,9 +14,55 @@ Two packages for Arch Linux and Arch-based systems such as Omarchy
 
 Both build from source with makepkg and run on x86_64 and aarch64.
 
+## Install from the signed repository
+
+`ztop-monitor` for x86_64, from zTop's own pacman repository, so
+`pacman -Syu` keeps it current (decision 0098). **It is not open yet:**
+it opens with a release after 0.3.0, and until then
+`https://downloads.bristleconeit.com/ztop/arch/` answers "not found".
+Build from a checkout (below) in the meantime, and always for
+`ztop-desktop` or aarch64.
+
+Trust the signing key, once per machine:
+
+    key="$(mktemp)"
+    curl -fsSL https://downloads.bristleconeit.com/ztop/arch/ztop-archive-keyring.asc -o "$key"
+    sudo pacman-key --add "$key"
+    sudo pacman-key --lsign-key 95AC000B4F4D70F24276DA2A768EE42A6FCBED6D
+
+The last line trusts the key with that fingerprint and no other, so it
+fails if the download was some other key. It is the "Bristlecone IT
+Services apt signing" key that also signs the apt repository;
+[packaging/README.md](../README.md) gives the same fingerprint, and
+`packaging/linux/ztop-archive-keyring.asc` in this repository is the
+same key.
+
+Then add the repository to the end of `/etc/pacman.conf` and install:
+
+    sudo tee -a /etc/pacman.conf <<'EOF'
+
+    [ztop]
+    SigLevel = Required DatabaseRequired
+    Server = https://downloads.bristleconeit.com/ztop/arch/$arch
+    EOF
+    sudo pacman -Syu ztop-monitor
+
+`SigLevel` makes pacman refuse a package or a package list that the key
+did not sign. A `ztop-monitor` you built yourself is replaced by the
+next newer version from the repository; your settings and paired clients
+stay. After an upgrade, restart the user agent if you run it:
+`systemctl --user restart ztop-agent`.
+
+On Omarchy, `omarchy-refresh-pacman` puts Omarchy's own
+`/etc/pacman.conf` back, without this section. Add the section again
+afterwards; the key stays trusted.
+
+To stop using the repository, delete the section and run
+`sudo pacman-key --delete 95AC000B4F4D70F24276DA2A768EE42A6FCBED6D`.
+
 ## Install from a checkout
 
-Until the packages are on the AUR, build them from this repository:
+Build either package from this repository:
 
     sudo pacman -S --needed base-devel git rust
     git clone https://github.com/BITS-Freeware/zTop && cd zTop
@@ -66,6 +112,9 @@ have no firewall unless you set one up.
 
 ## Publish to the AUR
 
+This waits until the AUR accepts new accounts again. The signed
+repository stays either way.
+
 For a release that is tagged on GitHub, with an AUR account that has
 your SSH key:
 
@@ -84,5 +133,7 @@ release, set `pkgver` in the PKGBUILD here first and reset `pkgrel` to
 `packaging/arch/check-arch.sh ztop-monitor`, as root on a disposable
 Arch machine or container, builds the package from the checkout with
 its tests, lints it with namcap, installs it, pairs a client with the
-installed agent and removes it. The Packaging workflow's Arch job runs
-it in an `archlinux` container on a GitHub-hosted runner.
+installed agent and removes it. Then it keeps the package in
+`dist/arch/`, with a `.sha256` beside it. The Packaging workflow's Arch
+job runs it in an `archlinux` container on a GitHub-hosted runner, and
+uploads both files as the `ztop-arch-x86_64` artifact.

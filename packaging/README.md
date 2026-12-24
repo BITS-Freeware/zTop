@@ -58,8 +58,8 @@ pair your own client with a code from `ztop pair --manage`.
 ## Arch Linux and Omarchy
 
 Build and install the `ztop-monitor` package with makepkg; see
-[arch/README.md](arch/README.md), which also covers serving the network
-and Omarchy's firewall.
+[arch/README.md](arch/README.md), which also covers the signed pacman
+repository (not open yet), serving the network, and Omarchy's firewall.
 
 ## Debian and Ubuntu (apt)
 
@@ -129,6 +129,11 @@ ED6D`, expires 2029-11-08).
   through a repository signed with a throwaway key. The Packaging
   workflow runs both on Debian 12 for amd64 and arm64 and keeps the
   packages as the `ztop-linux-amd64` and `ztop-linux-arm64` artifacts.
+- `packaging/arch/check-arch.sh ztop-monitor` does the same for the Arch
+  package, and the workflow keeps it as the `ztop-arch-x86_64` artifact.
+  Its version is the PKGBUILD's, with no build number, so every build
+  between two releases has the last release's version. Publish only the
+  Packaging run of the commit that a release tagged (decision 0098).
 - Publishing happens outside this repository, which holds no signing
   key and no credentials for the downloads site (decision 0074). The
   publishing job takes a Packaging run's two artifacts, signs the
