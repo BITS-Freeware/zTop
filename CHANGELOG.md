@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Metrics for Prometheus.** The agent and the hub answer `GET /metrics`, under the same pairing and token rules as everything else. A hub covers every machine it watches. [docs/prometheus.md](docs/prometheus.md) has the setup and the list of metrics (decision 0091).
 - `/v1/history` on the agent and the hub takes `points=N`, the most samples to send, spread evenly over the window (decision 0088).
 
 ### Changed

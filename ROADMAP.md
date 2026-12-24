@@ -4,14 +4,14 @@ What comes next, and what is built. [STATUS.md](STATUS.md) says where the work s
 
 ## Next
 
-- **A release** with the work since 0.2.0; [CHANGELOG.md](CHANGELOG.md) lists it.
+- **A release** with the work since 0.2.1; [CHANGELOG.md](CHANGELOG.md) lists it.
 - **The Arch User Repository.** The first upload of `ztop-monitor` and `ztop-desktop`, prepared by `packaging/arch/prepare-aur.sh`. It waits on the AUR, which is not accepting new accounts.
 - **Recorded runs on real hardware.** zTop for Linux on a machine with temperature sensors and fans, and the agent's budget over a full hour on a busy macOS and a busy Linux host.
 - **Sensors on newer Apple chips.** The SMC's key names change with each generation, so each new chip needs its own list.
 
 ## Later Candidates
 
-An iPhone app, BSD, metric export (Prometheus), and push notifications through a hub.
+BSD, and push notifications through a hub. The iPhone app is developed with the iPad and Mac app.
 
 ## Not Planned
 
@@ -42,5 +42,7 @@ Remote command execution of any kind, a cloud service, accounts, and Windows.
 | L3 | Processes and signals (decision 0067) |
 | L4 | Discovery, alerts, and the hub (decision 0075) |
 | L5 | A `.deb`, a Flatpak, and the Arch package (decisions 0076 and 0083) |
+
+**Metrics for Prometheus** (decision 0091): the agent and the hub answer `GET /metrics`; [docs/prometheus.md](docs/prometheus.md) says how to use it.
 
 A milestone is done when `scripts/check.sh` and CI are green, what it added is checked off in the parity list, and STATUS.md says so.

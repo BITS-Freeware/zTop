@@ -28,6 +28,7 @@ pub mod macos_power;
 pub mod model;
 pub mod paths;
 pub mod power;
+pub mod prometheus;
 pub mod trace;
 
 /// Reads a recorded fixture into a [`Sample`], choosing the platform
