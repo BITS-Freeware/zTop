@@ -124,7 +124,7 @@ impl History {
     pub fn memory(&self) -> Vec<Line> {
         let percent = |used: &ztop_core::model::Metric, total: &ztop_core::model::Metric| {
             (used.available && total.available && total.value > 0.0)
-                .then(|| used.value / total.value * 100.0)
+                .then_some(used.value / total.value * 100.0)
         };
         let lines = [
             Line {
