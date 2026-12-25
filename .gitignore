@@ -7,6 +7,9 @@
 # .deb packages built by packaging/build-deb.sh
 /*.deb
 
+# Packages built by packaging/arch/ and by build-deb.sh --out dist
+/dist
+
 .DS_Store
 
 # The desktop app's own workspace
