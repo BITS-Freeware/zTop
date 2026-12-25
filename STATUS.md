@@ -4,13 +4,14 @@ Updated after every working session.
 
 - **Current milestone:** zTop for Linux is complete through L5 (packaging); next, the first AUR upload and the recorded runs on real hardware.
 - **Last done:** release 0.3.0: the macOS power collector's crash fix, `GET /metrics` for Prometheus, temperatures on every Apple chip, about half the CPU time on a Mac, and the fourth review's fixes.
-- **Next step:** the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.3.0` tag (`packaging/arch/prepare-aur.sh`); a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it.
+- **Next step:** the first release published to the signed pacman repository (decision 0098); the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.3.0` tag (`packaging/arch/prepare-aur.sh`); a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it.
 - **Blocked on:** the first AUR upload: the AUR is not accepting new account registrations (2026-12-15), so it waits until they reopen.
 
 ## Log
 
 Newest first. One or two lines per session: what changed, what is next.
 
+- 2026-12-24 (Arch artifact): The Packaging workflow keeps the `ztop-monitor` package that passed its checks, with a SHA-256 beside it, as the `ztop-arch-x86_64` artifact, for a signed pacman repository published outside this one (decision 0098). `packaging/arch/README.md` says how to add that repository. Next: a release whose Packaging run carries the artifact, then the README's "not open yet" goes.
 - 2026-12-24 (release workflow): The workflow publishes only the commit that added the version, orders a final version after its own betas, and fails on a changelog heading that is not a version (decision 0096). 0.3.0 was published correctly, but a later merge could have been tagged in its place while its macOS check waited for a runner. Next: unchanged.
 - 2026-12-24 (Homebrew): The formula builds v0.3.0, straight from v0.2.0, because 0.2.1 ended within seconds on some Macs with macOS 27. Next: publish the packages, and an hour-long budget run on an M5.
 - 2026-12-24 (disk images): Read-only disk images no longer count as full disks (decision 0094). The app's iPad pictures showed a Mac's simulator images at 97 percent, in red, and a disk alert looks at the fullest disk. Checked on a Linux machine with three squashfs mounts; the Mac rule has a unit test, and its live check is a look at a Mac with Xcode. It missed 0.3.0. Next: the release after it.

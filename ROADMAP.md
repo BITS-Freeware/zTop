@@ -4,6 +4,7 @@ What comes next, and what is built. [STATUS.md](STATUS.md) says where the work s
 
 ## Next
 
+- **The signed pacman repository.** `ztop-monitor` from zTop's own repository, starting with the next release (decision 0098).
 - **The Arch User Repository.** The first upload of `ztop-monitor` and `ztop-desktop`, prepared by `packaging/arch/prepare-aur.sh`. It waits on the AUR, which is not accepting new accounts.
 - **Recorded runs on real hardware.** zTop for Linux on a machine with temperature sensors and fans, and the agent's budget over a full hour on a busy macOS and a busy Linux host.
 

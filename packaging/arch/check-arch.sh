@@ -4,7 +4,9 @@
 # Checks an Arch package the way people get it: builds it from this checkout with
 # makepkg-local.sh (tests included), lints the PKGBUILD and the package with namcap, installs it
 # with pacman, checks what it put where, pairs a client with the installed agent, and removes
-# it again. CI's Arch job runs it in an archlinux container.
+# it again. Only then does it keep the package, in dist/arch/ with a .sha256 beside it, so what
+# is there has passed every check. CI's Arch job runs it in an archlinux container and uploads
+# that directory.
 #
 # Run as root, on a disposable Arch machine or container, from a checkout:
 #
@@ -99,4 +101,10 @@ esac
 step "pacman removes it"
 pacman -R --noconfirm "$PKG"
 ! pacman -Qq "$PKG" >/dev/null 2>&1 || fail "$PKG is still installed"
-echo "check-arch: $PKG ok"
+
+step "Keep the checked package"
+NAME="$(basename "$FILE")"
+mkdir -p dist/arch
+install -m644 "$FILE" "dist/arch/$NAME"
+(cd dist/arch && sha256sum "$NAME" > "$NAME.sha256" && sha256sum --strict -c "$NAME.sha256")
+echo "check-arch: $PKG ok, kept as dist/arch/$NAME"
