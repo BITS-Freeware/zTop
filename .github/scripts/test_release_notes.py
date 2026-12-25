@@ -57,6 +57,45 @@ class ReleaseNotesTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             rn.newest("## Next release\n- x\n")
 
+    def test_release_sorts_after_its_prereleases(self):
+        order = ["0.2.9", "0.3.0-alpha", "0.3.0-alpha.1", "0.3.0-alpha.beta",
+                 "0.3.0-beta.2", "0.3.0-beta.11", "0.3.0-rc.1", "0.3.0", "0.10.0"]
+        self.assertEqual(sorted(reversed(order), key=rn.precedence), order)
+
+    def test_newest_tag(self):
+        tags = ["v0.3.0-beta.1\n", "v0.3.0\n", "v0.2.0\n", "latest\n", "v1\n"]
+        self.assertEqual(rn.newest_tag(tags), "v0.3.0")
+        self.assertIsNone(rn.newest_tag(["nightly"]))
+
+    def test_newer_command(self):
+        import io
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+            f.write("## [0.3.0] - 2027-01-05\n- x\n")
+        try:
+            def run(tags):
+                old_in, old_out = sys.stdin, sys.stdout
+                sys.stdin, sys.stdout = io.StringIO(tags), io.StringIO()
+                try:
+                    return rn.main(["newer", "--file", f.name]), sys.stdout.getvalue()
+                finally:
+                    sys.stdin, sys.stdout = old_in, old_out
+            self.assertEqual(run("v0.2.0\nv0.3.0-beta.1\n"), (0, ""))
+            self.assertEqual(run(""), (0, ""))
+            self.assertEqual(run("v0.3.0\n"), (1, "v0.3.0\n"))
+            self.assertEqual(run("v0.4.0-beta.1\n"), (1, "v0.4.0-beta.1\n"))
+        finally:
+            os.unlink(f.name)
+
+    def test_bad_heading_exits_2(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+            f.write("## 0.3 \u2014 x\n- x\n")
+        try:
+            self.assertEqual(rn.main(["check", "--file", f.name]), 2)
+        finally:
+            os.unlink(f.name)
+
 
 if __name__ == "__main__":
     unittest.main()
