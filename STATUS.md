@@ -4,13 +4,14 @@ Updated after every working session.
 
 - **Current milestone:** zTop for Linux is complete through L5 (packaging); next, the first AUR upload and the recorded runs on real hardware.
 - **Last done:** release 0.3.0: the macOS power collector's crash fix, `GET /metrics` for Prometheus, temperatures on every Apple chip, about half the CPU time on a Mac, and the fourth review's fixes.
-- **Next step:** the first release published to the signed pacman repository (decision 0098); the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.3.0` tag (`packaging/arch/prepare-aur.sh`); a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy macOS and Linux host, and record it.
+- **Next step:** the first release published to the signed pacman repository (decision 0098); the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.3.0` tag (`packaging/arch/prepare-aur.sh`); a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy Linux host, and record it.
 - **Blocked on:** the first AUR upload: the AUR is not accepting new account registrations (2026-12-15), so it waits until they reopen.
 
 ## Log
 
 Newest first. One or two lines per session: what changed, what is next.
 
+- 2026-12-25 (Mac download and budget): Mac users can download a signed and notarized `ztop` 0.3.0, built outside this repository from its tag; the README and `packaging/README.md` say how. Release 0.3.0 ran for an hour on a busy M5 Pro with one client: 0.91% of a core on average, 1.07% in the highest minute, and 19 MiB at most, against budgets of 1% and 30 MB; 0.40% without a client (decision 0097). With 900 or more processes it sits at 1.00%. Next: the same hour on a busy Linux host.
 - 2026-12-24 (Arch artifact): The Packaging workflow keeps the `ztop-monitor` package that passed its checks, with a SHA-256 beside it, as the `ztop-arch-x86_64` artifact, for a signed pacman repository published outside this one (decision 0098). `packaging/arch/README.md` says how to add that repository. Next: a release whose Packaging run carries the artifact, then the README's "not open yet" goes.
 - 2026-12-24 (release workflow): The workflow publishes only the commit that added the version, orders a final version after its own betas, and fails on a changelog heading that is not a version (decision 0096). 0.3.0 was published correctly, but a later merge could have been tagged in its place while its macOS check waited for a runner. Next: unchanged.
 - 2026-12-24 (Homebrew): The formula builds v0.3.0, straight from v0.2.0, because 0.2.1 ended within seconds on some Macs with macOS 27. Next: publish the packages, and an hour-long budget run on an M5.
