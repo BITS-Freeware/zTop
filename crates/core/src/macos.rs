@@ -542,14 +542,12 @@ pub(crate) fn sample_from_parts(
 ///
 /// Pure so tests cover the parsing without a live machine; the live
 /// reader (`apple_silicon_topology`) only feeds it sysctl values.
-/// Compiled on macOS and in tests: elsewhere there is no caller, and
-/// dead code fails the clippy gate.
-#[cfg(any(target_os = "macos", test))]
+/// Compiled everywhere, so that its fuzz target runs on Linux too.
 pub struct ChipTopology {
-    pub(crate) chip_name: Option<String>,
-    pub(crate) e_cores: Option<u64>,
-    pub(crate) p_cores: Option<u64>,
-    pub(crate) s_cores: Option<u64>,
+    pub chip_name: Option<String>,
+    pub e_cores: Option<u64>,
+    pub p_cores: Option<u64>,
+    pub s_cores: Option<u64>,
 }
 
 /// Classify perflevel sysctl values into chip name and core-type counts.
@@ -560,7 +558,6 @@ pub struct ChipTopology {
 /// name, so a name nobody has seen yet contributes nothing instead of a
 /// wrong count. A non-Apple brand leaves the chip
 /// name unset — Intel Macs get no Apple Silicon data at all.
-#[cfg(any(target_os = "macos", test))]
 pub fn parse_chip_topology(brand: Option<&str>, levels: &[(&str, u64)]) -> ChipTopology {
     let chip_name = brand
         .filter(|name| name.starts_with("Apple"))

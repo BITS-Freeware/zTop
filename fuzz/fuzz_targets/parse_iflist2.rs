@@ -11,5 +11,5 @@ use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     // The parser should never panic, even on malformed input.
-    let _ = ztop_core::macos_io::parse_iflist2(data, |_| None);
+    let _ = ztop_core::macos_iflist::parse_iflist2(data, |_| None);
 });
