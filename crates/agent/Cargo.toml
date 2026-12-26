@@ -13,7 +13,7 @@ getrandom = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 libc = { workspace = true }
-mdns-sd = "0.21.7"
+mdns-sd = "0.23.1"
 rcgen = { workspace = true }
 rustls = { workspace = true }
 rustls-pki-types = { workspace = true }

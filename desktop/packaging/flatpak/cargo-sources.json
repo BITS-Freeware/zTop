@@ -730,14 +730,14 @@
   {
     "type": "archive",
     "archive-type": "tar-gzip",
-    "url": "https://static.crates.io/crates/mdns-sd/mdns-sd-0.21.7.crate",
-    "sha256": "e6743ed743ff2bada2b8651ef298d3f98addb0b74844f19cdd57137d8bd0219e",
-    "dest": "cargo/vendor/mdns-sd-0.21.7"
+    "url": "https://static.crates.io/crates/mdns-sd/mdns-sd-0.23.1.crate",
+    "sha256": "8f8b7c8adf0f20ef79dcd97e3d53ef9b733ed47496611a9abbccd2f8fd4eeaef",
+    "dest": "cargo/vendor/mdns-sd-0.23.1"
   },
   {
     "type": "inline",
-    "contents": "{\"package\": \"e6743ed743ff2bada2b8651ef298d3f98addb0b74844f19cdd57137d8bd0219e\", \"files\": {}}",
-    "dest": "cargo/vendor/mdns-sd-0.21.7",
+    "contents": "{\"package\": \"8f8b7c8adf0f20ef79dcd97e3d53ef9b733ed47496611a9abbccd2f8fd4eeaef\", \"files\": {}}",
+    "dest": "cargo/vendor/mdns-sd-0.23.1",
     "dest-filename": ".cargo-checksum.json"
   },
   {

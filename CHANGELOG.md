@@ -18,6 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The agent could advertise its machine over Bonjour under a wrong name, `host-2.local`, after the machine gained an address, as on Wi-Fi with IPv6 (decision 0099).
 - Read-only disk images no longer count as full disks: the snaps on Ubuntu, and the simulator and system images on a Mac (decision 0094). A disk alert fired at once on such a machine and never cleared.
 - The average CPU use leaves out cores that are switched off. A machine that runs with half of its cores never read above 50 percent, so its CPU alerts could not fire.
 - A Mac with two fans shows both (decision 0100). Only the first one was read.
