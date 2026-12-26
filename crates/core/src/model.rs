@@ -461,6 +461,30 @@ pub struct Cpu {
     pub offline: Vec<usize>,
 }
 
+impl Cpu {
+    /// Whether this core is switched off, so that its zeros are no
+    /// readings.
+    pub fn is_offline(&self, core: usize) -> bool {
+        self.offline.contains(&core)
+    }
+
+    /// How many cores are running.
+    pub fn online_count(&self) -> usize {
+        (0..self.busy_percent.len())
+            .filter(|core| !self.is_offline(*core))
+            .count()
+    }
+
+    /// Mean busy percent over the running cores, as the kernel's own
+    /// total counts it; `None` without any. A machine with half of its
+    /// cores switched off is 100 percent busy when the others are.
+    pub fn mean_busy_percent(&self) -> Option<f64> {
+        let running = self.online_count();
+        // The zeros of the others add nothing to the sum.
+        (running > 0).then(|| self.busy_percent.iter().sum::<f64>() / running as f64)
+    }
+}
+
 /// Memory and swap in bytes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Memory {
@@ -627,7 +651,7 @@ pub struct AppleSilicon {
     /// Peak power in watts observed during the history window.
     pub peak_watts: Metric,
     /// Thermal pressure level (0 = none, 1 = light, 2 = moderate,
-    /// 3 = severe).
+    /// 3 = severe). macOS publishes no level between none and moderate.
     pub thermal_pressure: Metric,
     /// Power-history samples for the chart (most recent last).
     pub power_history: Vec<PowerSample>,
@@ -814,6 +838,28 @@ mod tests {
         assert!(fields.remove("s_core_count").is_some());
         let read: AppleSilicon = serde_json::from_value(old).expect("deserialize");
         assert_eq!(read, AppleSilicon::default());
+    }
+
+    /// Regression: the mean counted a switched-off core as an idle one,
+    /// so a machine with half of its cores off never read above 50.
+    #[test]
+    fn the_mean_leaves_out_cores_that_are_off() {
+        let mut cpu = Cpu {
+            cores: Vec::new(),
+            busy_percent: vec![100.0, 0.0, 80.0, 0.0],
+            state_percent: Vec::new(),
+            frequency_mhz: Vec::new(),
+            offline: Vec::new(),
+        };
+        assert_eq!(cpu.mean_busy_percent(), Some(45.0));
+        cpu.offline = vec![1, 3];
+        assert_eq!(cpu.mean_busy_percent(), Some(90.0));
+        assert_eq!(cpu.online_count(), 2);
+        assert!(cpu.is_offline(3) && !cpu.is_offline(2));
+        cpu.offline = vec![0, 1, 2, 3];
+        assert_eq!(cpu.mean_busy_percent(), None);
+        cpu.busy_percent.clear();
+        assert_eq!(cpu.mean_busy_percent(), None);
     }
 
     #[test]

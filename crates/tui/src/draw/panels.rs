@@ -211,11 +211,7 @@ pub(crate) fn draw_silicon(frame: &mut Frame, ui: &Ui, area: ratatui::layout::Re
         _ => fallback.to_string(),
     };
     let logical = sample.cpu.busy_percent.len();
-    let busy_mean = if logical > 0 {
-        sample.cpu.busy_percent.iter().sum::<f64>() / logical as f64
-    } else {
-        0.0
-    };
+    let busy_mean = sample.cpu.mean_busy_percent().unwrap_or(0.0);
     let per_core = sample
         .cpu
         .busy_percent
