@@ -19,6 +19,7 @@ pub mod host;
 pub mod linux;
 pub mod linux_gpu;
 pub mod macos;
+pub mod macos_iflist;
 #[cfg(target_os = "macos")]
 pub mod macos_io;
 #[cfg(target_os = "macos")]

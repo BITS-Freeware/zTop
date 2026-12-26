@@ -36,7 +36,7 @@ jobs:
       - run: cross clippy --workspace --all-targets --target aarch64-unknown-linux-gnu -- -D warnings
   fuzz:
     name: Fuzz smoke
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
@@ -48,20 +48,16 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # nightly
         with:
           toolchain: nightly-2026-11-01
-      # Install cargo-fuzz with the nightly toolchain, not the
-      # runner's preinstalled rust: that one is x86_64 (Rosetta), and
-      # a cargo-fuzz built with it targets x86_64-apple-darwin, which
-      # the arm64 nightly toolchain has no std for, so every target
-      # fails with E0463. An arm64 cargo-fuzz targets the native
-      # aarch64-apple-darwin (decision 0059).
+      # Built with the nightly toolchain, not the runner's own rust, so
+      # that it targets what that nightly has a std for (decision 0059).
       - name: Install cargo-fuzz
         run: cargo +nightly-2026-11-01 install cargo-fuzz --version 0.13.2 --locked
       - uses: Swatinem/rust-cache@98c8021b550208e191a6a3145459bfc9fb29c4c0 # v2.8.0
         with:
           workspaces: fuzz
       # Every network-facing parser runs a short fuzz smoke on every
-      # push (decision 0057); macOS is the host where all seventeen
-      # targets compile, including the macOS-only sysctl one.
+      # push (decision 0057). All of them build on Linux, the parsers of
+      # macOS data included.
       - run: scripts/fuzz-smoke.sh
         env:
           ZTOP_FUZZ_TOOLCHAIN: nightly-2026-11-01
