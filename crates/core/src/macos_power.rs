@@ -5,7 +5,9 @@
 //! - GPU watts: `GPU Energy` channel from IOReport "Energy Model" group.
 //! - SMC temperatures: every Tp and Te key (CPU) and Tg key (GPU), as a
 //!   hottest and an average (decision 0090).
-//! - SMC fans: F0Ac (current RPM), F0Mx (max RPM).
+//! - SMC fans: F0Ac (current RPM) and F0Mx (max RPM), and the same for
+//!   each further fan that FNum counts (decision 0100).
+//! - Thermal pressure: the level macOS publishes (decision 0100).
 //! - System power: PSTR (whole-system draw).
 
 use crate::model::*;
@@ -126,7 +128,17 @@ unsafe extern "C" {
     // mach_task_self() is the macro form of this global (mach/mach.h).
     static mach_task_self_: mach_port_t;
     fn IOObjectRelease(object: io_service_t) -> kern_return_t;
+
+    // notify(3)
+    fn notify_register_check(
+        name: *const std::os::raw::c_char,
+        out_token: *mut std::os::raw::c_int,
+    ) -> u32;
+    fn notify_get_state(token: std::os::raw::c_int, state: *mut u64) -> u32;
+    fn notify_cancel(token: std::os::raw::c_int) -> u32;
 }
+
+const NOTIFY_STATUS_OK: u32 = 0;
 
 const TASK_NULL: task_t = 0;
 const KCFSTR_ENCODING_UTF8: u32 = 0x0800_0100;
@@ -465,16 +477,25 @@ struct SmcSensors {
     /// The keys of the temperature groups, found once.
     groups: Vec<(TempGroup, String)>,
     group_temps: power::Every<Vec<TempSensor>>,
-    /// The fan's highest speed, which never changes.
-    fan_max: Option<f64>,
+    /// Each fan's highest speed, which never changes.
+    fan_max: Vec<Option<f64>>,
+}
+
+/// How many fans to read: what `FNum` says, up to the ten that a key's
+/// one digit can name. A Mac that does not say is asked about one.
+fn fan_count(told: Option<f64>) -> usize {
+    told.map_or(1, |count| count.clamp(0.0, 10.0) as usize)
 }
 
 impl SmcSensors {
     fn new() -> Option<Self> {
         let mut smc = SmcConn::new()?;
+        let fans = fan_count(smc.read_key("FNum"));
         Some(Self {
             groups: smc.find_groups(),
-            fan_max: smc.read_key("F0Mx"),
+            fan_max: (0..fans)
+                .map(|fan| smc.read_key(&format!("F{fan}Mx")))
+                .collect(),
             smc,
             group_temps: power::Every::new(GROUPS_EVERY),
         })
@@ -497,16 +518,15 @@ impl SmcSensors {
         }));
 
         // Fans
-        let fans = [
-            (smc.read_key("F0Ac"), "Fan 0 current"),
-            (*fan_max, "Fan 0 max"),
-        ];
-        for (value, label) in fans {
-            if let Some(value) = value {
-                sensors.fans.push(Fan {
-                    label: label.to_string(),
-                    rpm: Metric::available(value, Unit::RevolutionsPerMinute),
-                });
+        for (fan, max) in fan_max.iter().enumerate() {
+            let current = smc.read_key(&format!("F{fan}Ac"));
+            for (value, which) in [(current, "current"), (*max, "max")] {
+                if let Some(value) = value {
+                    sensors.fans.push(Fan {
+                        label: format!("Fan {fan} {which}"),
+                        rpm: Metric::available(value, Unit::RevolutionsPerMinute),
+                    });
+                }
             }
         }
 
@@ -719,26 +739,60 @@ impl GpuUtil {
     }
 }
 
-// ── Thermal pressure via pmset ───────────────────────────────────────
-/// Map `pmset -g therm` output to a pressure level (0 = none).
-///
-/// Only the no-warning shape is verifiable on the development machine;
-/// any other output stays unavailable rather than guessed (decision
-/// 0033). Pure so the tests cover it without a live host.
-fn thermal_level(text: &str) -> Option<u8> {
-    if text.contains("No thermal warning level has been recorded") {
-        return Some(0);
+// ── Thermal pressure ─────────────────────────────────────────────────
+/// The level macOS publishes under `kOSThermalNotificationPressureLevelName`
+/// (`libkern/OSThermalNotification.h`), as the levels of
+/// [`AppleSilicon::thermal_pressure`]. Pure, because no test can heat a
+/// Mac.
+fn thermal_level(published: u64) -> Option<u8> {
+    match published {
+        // Nominal.
+        0 => Some(0),
+        // Moderate.
+        1 => Some(2),
+        // Heavy, then trapping and sleeping, which protect the machine.
+        2..=4 => Some(3),
+        // A level the header does not name is not guessed at.
+        _ => None,
     }
-    None
 }
 
-/// Run `pmset -g therm`, killed after two seconds, and map it to a
-/// pressure level.
-fn thermal_pressure_level() -> Option<u8> {
-    let mut pmset = std::process::Command::new("pmset");
-    pmset.arg("-g").arg("therm");
-    let out = power::output_within(pmset, std::time::Duration::from_secs(2))?;
-    thermal_level(&String::from_utf8_lossy(&out))
+/// A registration for the published level, which any process may read.
+#[derive(Debug)]
+struct ThermalPressure {
+    token: std::os::raw::c_int,
+}
+
+impl ThermalPressure {
+    fn new() -> Option<Self> {
+        let mut token = 0;
+        // SAFETY: the name ends in a zero, and the call stores one token.
+        let status = unsafe {
+            notify_register_check(
+                c"com.apple.system.thermalpressurelevel".as_ptr(),
+                &mut token,
+            )
+        };
+        (status == NOTIFY_STATUS_OK).then_some(Self { token })
+    }
+
+    fn level(&self) -> Option<u8> {
+        let mut state = 0;
+        // SAFETY: the token is registered until drop, and the call
+        // stores one 64-bit value.
+        let status = unsafe { notify_get_state(self.token, &mut state) };
+        if status != NOTIFY_STATUS_OK {
+            return None;
+        }
+        thermal_level(state)
+    }
+}
+
+impl Drop for ThermalPressure {
+    fn drop(&mut self) {
+        // SAFETY: the token is ours, and nothing uses it afterwards.
+        unsafe { notify_cancel(self.token) };
+    }
 }
 
 // ── Combined power collector ─────────────────────────────────────────
@@ -748,8 +802,7 @@ pub struct MacOsPower {
     gpu: Option<GpuEnergy>,
     gpu_util: Option<GpuUtil>,
     history: PowerHistory,
-    /// Thermal pressure, read at most every [`power::THERMAL_EVERY`].
-    thermal: power::Every<Option<u8>>,
+    thermal: Option<ThermalPressure>,
 }
 
 impl Default for MacOsPower {
@@ -765,7 +818,7 @@ impl MacOsPower {
             gpu: GpuEnergy::new(),
             gpu_util: GpuUtil::new(),
             history: PowerHistory::new(),
-            thermal: power::Every::new(power::THERMAL_EVERY),
+            thermal: ThermalPressure::new(),
         }
     }
 
@@ -806,9 +859,8 @@ impl MacOsPower {
             silicon.gpu_busy_percent = Metric::available(percent, Unit::Percent);
         }
 
-        // Thermal pressure via `pmset -g therm` (decision 0033), at most
-        // every 30 seconds.
-        if let Some(level) = self.thermal.get(Instant::now(), thermal_pressure_level) {
+        // Thermal pressure, as macOS publishes it (decision 0100).
+        if let Some(level) = self.thermal.as_ref().and_then(ThermalPressure::level) {
             silicon.thermal_pressure = Metric::available(f64::from(level), Unit::Count);
         }
 
@@ -1019,18 +1071,27 @@ mod tests {
     }
 
     #[test]
-    fn thermal_level_reads_the_no_warning_shape() {
-        assert_eq!(
-            thermal_level("Note: No thermal warning level has been recorded\n"),
-            Some(0)
-        );
+    fn published_thermal_levels_become_ours() {
+        let ours: Vec<_> = (0..6).map(thermal_level).collect();
+        let expected = [Some(0), Some(2), Some(3), Some(3), Some(3), None];
+        assert_eq!(ours, expected);
+        assert_eq!(thermal_level(u64::MAX), None);
     }
 
     #[test]
-    fn thermal_level_stays_unavailable_on_unknown_shapes() {
-        // The nonzero shapes were never observed on the development
-        // machine, so anything else is honest absence, not a guess.
-        assert_eq!(thermal_level("CPU_Speed_Limit = 50\n"), None);
-        assert_eq!(thermal_level(""), None);
+    fn thermal_pressure_survives_repeated_reads() {
+        let thermal = ThermalPressure::new().expect("a registration");
+        repeat(|| assert!(thermal.level().is_some_and(|level| level <= 3)));
+    }
+
+    /// Regression: a Mac with two fans showed only the first.
+    #[test]
+    fn every_fan_the_mac_counts_is_read() {
+        assert_eq!(fan_count(Some(2.0)), 2);
+        assert_eq!(fan_count(Some(0.0)), 0);
+        assert_eq!(fan_count(None), 1);
+        // One digit names a fan, so no count goes past ten.
+        assert_eq!(fan_count(Some(200.0)), 10);
+        assert_eq!(fan_count(Some(f64::NAN)), 0);
     }
 }

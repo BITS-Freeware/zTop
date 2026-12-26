@@ -235,8 +235,15 @@ fn draw(
     }
 }
 
-/// One column per core, filled to its busy percent, on a faint track.
-fn draw_cores(area: &gtk::DrawingArea, cr: &cairo::Context, width: i32, height: i32, busy: &[f64]) {
+/// One column per core, filled to its busy percent, on a faint track. A
+/// core that is switched off keeps its place, without a track.
+fn draw_cores(
+    area: &gtk::DrawingArea,
+    cr: &cairo::Context,
+    width: i32,
+    height: i32,
+    busy: &[Option<f64>],
+) {
     if busy.is_empty() {
         return;
     }
@@ -247,6 +254,9 @@ fn draw_cores(area: &gtk::DrawingArea, cr: &cairo::Context, width: i32, height: 
     let ink = area.color();
     let (r, g, b) = PALETTE[0];
     for (i, value) in busy.iter().enumerate() {
+        let Some(value) = value else {
+            continue;
+        };
         let x = i as f64 * (bar + gap);
         cr.set_source_rgba(
             f64::from(ink.red()),
@@ -272,7 +282,7 @@ pub struct Detail {
     title: adw::WindowTitle,
     status: gtk::Label,
     cores: gtk::DrawingArea,
-    core_values: Rc<RefCell<Vec<f64>>>,
+    core_values: Rc<RefCell<Vec<Option<f64>>>>,
     cpu: Chart,
     memory: Chart,
     memory_rows: gtk::Label,
@@ -300,7 +310,7 @@ impl Detail {
         status.add_css_class("dim-label");
 
         let cpu = Chart::new("CPU", Scale::Percent);
-        let core_values: Rc<RefCell<Vec<f64>>> = Rc::default();
+        let core_values: Rc<RefCell<Vec<Option<f64>>>> = Rc::default();
         let cores = gtk::DrawingArea::builder()
             .content_height(56)
             .hexpand(true)
@@ -475,10 +485,10 @@ impl Detail {
         self.title.set_subtitle(&subtitle.join(" · "));
 
         self.cpu.show(vec![Line {
-            label: format!("busy, {} cores", latest.cpu.busy_percent.len()),
+            label: format!("busy, {} cores", latest.cpu.online_count()),
             points: history.cpu(),
         }]);
-        self.show_cores(&latest.cpu.busy_percent);
+        self.show_cores(&latest.cpu);
 
         self.memory.show(history.memory());
         let memory = &latest.memory;
@@ -513,9 +523,12 @@ impl Detail {
     }
 
     /// A bar per core, drawn by [`draw_cores`].
-    fn show_cores(&self, busy: &[f64]) {
-        self.cores.set_visible(!busy.is_empty());
-        *self.core_values.borrow_mut() = busy.to_vec();
+    fn show_cores(&self, cpu: &ztop_core::model::Cpu) {
+        let busy = cpu.busy_percent.iter().enumerate();
+        *self.core_values.borrow_mut() = busy
+            .map(|(core, busy)| (!cpu.is_offline(core)).then_some(*busy))
+            .collect();
+        self.cores.set_visible(!cpu.busy_percent.is_empty());
         self.cores.queue_draw();
     }
 

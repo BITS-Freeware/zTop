@@ -16,7 +16,6 @@ use ztop_core::control;
 use ztop_core::model::{Process, Sample};
 
 use crate::config::Config;
-use crate::draw::header::cpu_percent_mean;
 use crate::draw::meters::{memory_gauge, swap_gauge};
 
 /// Which process column the table is sorted by.
@@ -550,7 +549,7 @@ impl Ui {
                 history.remove(0);
             }
         };
-        if let Some(mean) = cpu_percent_mean(sample) {
+        if let Some(mean) = sample.cpu.mean_busy_percent() {
             push(&mut self.avg_history, mean / 100.0);
         }
         if self.cpu_history.len() != sample.cpu.busy_percent.len() {
@@ -573,9 +572,9 @@ impl Ui {
         {
             push(&mut self.battery_history, battery.percent.value / 100.0);
         }
-        if cpu_percent_mean(sample).is_some() {
-            let cores = sample.cpu.busy_percent.len().max(1) as f64;
-            push(&mut self.load_history, sample.load_avg[0] / cores);
+        let cores = sample.cpu.online_count();
+        if cores > 0 {
+            push(&mut self.load_history, sample.load_avg[0] / cores as f64);
         }
     }
 }

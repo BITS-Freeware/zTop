@@ -10,10 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The Homebrew formula builds v0.3.0.
+- A core that is switched off reads `off` in the terminal, and has no bar in zTop for Linux. Both drew it as an idle core.
 
 ### Fixed
 
 - Read-only disk images no longer count as full disks: the snaps on Ubuntu, and the simulator and system images on a Mac (decision 0094). A disk alert fired at once on such a machine and never cleared.
+- The average CPU use leaves out cores that are switched off. A machine that runs with half of its cores never read above 50 percent, so its CPU alerts could not fire.
+- A Mac with two fans shows both (decision 0100). Only the first one was read.
+- A Mac under thermal pressure shows its level (decision 0100). The reading disappeared as soon as there was any pressure to report.
+- `ztop connect` says that an agent has no sample yet, when it has only just started, in place of a message that sounded like a broken agent.
 
 ## [0.3.0] - 2026-12-24
 

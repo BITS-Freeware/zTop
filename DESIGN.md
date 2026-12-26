@@ -6,7 +6,7 @@ zTop watches a mixed fleet of Macs and Linux machines. Its parts share one data 
 | --- | --- | --- |
 | `ztop` | One Rust binary. With no arguments it is an interactive terminal monitor. `ztop agent` serves metrics to the app or a hub. `ztop hub` collects from many agents and serves them as one. | macOS (Homebrew) and Linux (apt) |
 | zTop for Linux | A GTK4 and libadwaita desktop app: the fleet, one machine in detail, its processes, and alerts. It lives in `desktop/`. | Linux desktops |
-| zTop app | A universal SwiftUI app: a fleet overview, and a detail view for any one machine. | iPad and Mac; developed separately |
+| zTop app | A universal SwiftUI app: a fleet overview, and a detail view for any one machine. | iPhone, iPad, and Mac; developed separately |
 
 ## Goals
 
@@ -45,12 +45,12 @@ One `Collector` trait in the core crate, with one implementation per platform, e
 
 ## The Apps
 
-This is the design of the iPad and Mac app. zTop for Linux follows it with GTK4, with the desktop's keyring in place of the Keychain and desktop notifications for alerts (decision 0065).
+This is the design of the iPhone, iPad, and Mac app. zTop for Linux follows it with GTK4, with the desktop's keyring in place of the Keychain and desktop notifications for alerts (decision 0065).
 
 - **Fleet overview:** a grid of hosts, each a compact card with CPU, memory, GPU, power, and temperature at a glance, in the order the user likes; stale or unreachable hosts are obvious.
 - **Host detail:** live charts (Swift Charts) for every metric, the Apple Silicon view for Macs, a searchable, sortable process list, and disks, network, temperatures and fans.
 - **Alerts:** per-host or fleet-wide thresholds (for example CPU above 90% for 5 minutes, disk above 90%, host unreachable), shown in the app and as local notifications.
-- **Platforms:** iPad (including split view and Stage Manager sizes) and Mac, from one SwiftUI target. iPhone may come later; nothing should prevent it.
+- **Platforms:** iPhone, iPad (including split view and Stage Manager sizes), and Mac, from one SwiftUI target.
 - Tokens live in the Keychain. No accounts, no cloud service, no analytics.
 
 ## Packaging

@@ -8,8 +8,9 @@
 //! WebSocket stream carries the same samples as they arrive. Pairing
 //! and tokens live in [`auth`]; they are enforced wherever the agent
 //! is not deliberately serving the loopback interface in plain mode.
-//! TLS and control actions arrive later in milestone M4 under the
-//! transport decision (0003).
+//! TLS is in [`tls`], and control actions need both the agent's leave
+//! and a token granted that right (decision 0003). `/metrics` answers a
+//! Prometheus scraper (decision 0091).
 
 pub mod auth;
 mod history;
