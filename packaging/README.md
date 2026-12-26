@@ -11,6 +11,24 @@ Both point at `/usr/local/bin/ztop`; change it to wherever your
 package manager installed the binary. The `.deb` (below) ships its
 own copy of the systemd unit, pointed at `/usr/bin/ztop`.
 
+## macOS (signed download)
+
+    curl -fsSLO https://downloads.bristleconeit.com/ztop/mac/cli/ztop-latest-macos.zip
+    curl -fsSLO https://downloads.bristleconeit.com/ztop/mac/cli/ztop-latest-macos.zip.sha256
+    shasum -a 256 -c ztop-latest-macos.zip.sha256
+    unzip ztop-latest-macos.zip
+    sudo mkdir -p /usr/local/bin
+    sudo mv ztop-*-macos/ztop /usr/local/bin/
+
+The command runs on Apple silicon and Intel, and is built from the
+release's tag, signed, and notarized by Bristlecone IT Services. macOS
+asks Apple about it the first time it runs, so that run needs a network
+connection. Each version also stays at its own address, such as
+`https://downloads.bristleconeit.com/ztop/mac/cli/0.3.0/ztop-0.3.0-macos.zip`.
+It doesn't update itself: download it again after a release. The
+Homebrew formula ([homebrew/ztop.rb](homebrew/ztop.rb)) builds the same
+tag from source instead.
+
 ## macOS (launchd, per user)
 
     sed "s|/Users/YOU|$HOME|g" launchd/com.ztop.agent.plist \

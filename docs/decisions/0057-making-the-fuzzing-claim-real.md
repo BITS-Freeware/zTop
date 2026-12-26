@@ -50,3 +50,13 @@ when 0.1.0 was about to be tagged:
   (and for any future out-of-tree consumers).
 - Long fuzz runs (with ASan/UBSan, corpus retention) remain a manual
   step; the smoke is a regression gate, not a vulnerability sweep.
+
+## Note, 2026-12-26
+
+The `fuzz` job runs on Linux. GitHub often has no Mac free, and drops a
+job that waits too long: the smoke held up merges, and release 0.3.0,
+without having run at all. `parse_iflist2` moved from `macos_io` to
+`macos_iflist`, which is not limited to macOS, because it only reads
+bytes, and `parse_chip_topology` is compiled everywhere. So all eighteen
+targets build on Linux, and the interface parser's unit tests run there
+too. The macOS job still builds and tests every crate on a Mac.
