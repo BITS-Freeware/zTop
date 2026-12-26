@@ -65,10 +65,11 @@ pub struct RemoteCollector {
 /// An error status over TLS, named for what it means. A refused token
 /// is a pairing problem and a busy agent asks for a retry, not a broken
 /// agent; any other error status is never read as an envelope.
-fn tls_status(status: u16) -> Result<(), CollectError> {
+fn answer_status(status: u16) -> Result<(), CollectError> {
     let what = match status {
         401 => "a paired token (401): pair with --code",
         429 => "a free history reader (429): try again shortly",
+        503 => "a first sample yet (503): try again shortly",
         400.. => "a successful response",
         _ => return Ok(()),
     };
@@ -295,7 +296,7 @@ impl RemoteCollector {
             (Some(config), token) => {
                 let (status, text) =
                     https_get(&self.target, path, config, token.as_deref(), self.timeout)?;
-                tls_status(status)?;
+                answer_status(status)?;
                 text
             }
             (None, _) => http_get(&self.target, path, self.timeout)?,
@@ -725,12 +726,7 @@ impl Write for Deadlined {
 fn http_get(target: &str, path: &str, timeout: Duration) -> Result<String, CollectError> {
     let mut stream = Deadlined::connect(target, timeout)?;
     let (status, text) = exchange(&mut stream, "GET", target, path, None, None)?;
-    if status >= 400 {
-        return Err(CollectError::Unavailable {
-            origin: "agent",
-            what: "a successful response",
-        });
-    }
+    answer_status(status)?;
     Ok(text)
 }
 
@@ -1086,14 +1082,15 @@ mod tests {
     /// forever. The deadline now covers the whole exchange.
     #[test]
     fn every_tls_error_status_is_an_error_and_says_what_it_is() {
-        let what = |status| match tls_status(status) {
+        let what = |status| match answer_status(status) {
             Err(CollectError::Unavailable { what, .. }) => Some(what),
             _ => None,
         };
         assert_eq!(what(200), None);
         assert!(what(401).expect("401").contains("pair"));
         assert!(what(429).expect("429").contains("try again"));
-        for status in [400, 404, 500, 503] {
+        assert!(what(503).expect("503").contains("first sample"));
+        for status in [400, 404, 500] {
             assert_eq!(what(status), Some("a successful response"), "{status}");
         }
     }

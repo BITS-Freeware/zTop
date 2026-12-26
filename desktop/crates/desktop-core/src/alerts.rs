@@ -115,10 +115,10 @@ impl AlertRule {
             return false;
         };
         match self.kind {
-            AlertKind::Cpu => {
-                let busy = &sample.cpu.busy_percent;
-                !busy.is_empty() && busy.iter().sum::<f64>() / busy.len() as f64 > self.threshold
-            }
+            AlertKind::Cpu => sample
+                .cpu
+                .mean_busy_percent()
+                .is_some_and(|busy| busy > self.threshold),
             AlertKind::Memory => {
                 let m = &sample.memory;
                 m.total.available
@@ -312,6 +312,18 @@ mod tests {
 
     fn rule(kind: AlertKind, threshold: f64, seconds: u64) -> AlertRule {
         AlertRule::new("hot", None, kind, threshold, seconds)
+    }
+
+    /// Regression: cores that are switched off counted as idle ones, so a
+    /// CPU alert never fired on a machine that runs with half of them.
+    #[test]
+    fn cores_that_are_off_do_not_hold_a_cpu_alert_back() {
+        let mut sample = busy(95.0);
+        sample.cpu.busy_percent = vec![95.0, 0.0];
+        let rule = rule(AlertKind::Cpu, 80.0, 0);
+        assert!(!rule.is_violating(Some(&sample), false));
+        sample.cpu.offline = vec![1];
+        assert!(rule.is_violating(Some(&sample), false));
     }
 
     #[test]

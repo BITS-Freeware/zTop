@@ -190,6 +190,19 @@ fn the_cpu_row_leads_with_an_average_meter() {
     );
 }
 
+/// Regression: a core that is switched off was drawn as an idle one,
+/// and pulled the average down.
+#[test]
+fn a_core_that_is_off_says_so_and_leaves_the_average_alone() {
+    let mut s = sample();
+    s.cpu.busy_percent = vec![80.0, 0.0, 60.0, 0.0];
+    s.cpu.offline = vec![1, 3];
+    let rows = render(&ui_with(Some(s), None), 80, 24);
+    assert!(rows[1].contains("Avg 70%"), "{:?}", rows[1]);
+    assert!(rows[1].contains("1 off") && rows[1].contains("3 off"));
+    assert!(rows[1].contains("2 60%"), "{:?}", rows[1]);
+}
+
 /// The per-core meters split the busy fill by state: user `█`, nice
 /// `▓`, system `▒`, io-wait `░`, rare states `·` — legible in mono
 /// through the characters and in color through the styles too.

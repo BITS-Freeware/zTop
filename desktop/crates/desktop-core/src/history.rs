@@ -112,12 +112,9 @@ impl History {
             .collect()
     }
 
-    /// Mean busy percent over all cores.
+    /// Mean busy percent over the running cores.
     pub fn cpu(&self) -> Points {
-        self.series(|s| {
-            let busy = &s.cpu.busy_percent;
-            (!busy.is_empty()).then(|| busy.iter().sum::<f64>() / busy.len() as f64)
-        })
+        self.series(|s| s.cpu.mean_busy_percent())
     }
 
     /// Used memory and used swap, as percents of their totals.

@@ -180,7 +180,7 @@ fn draw_meter_cell(
         config::MeterKind::Load => {
             // The bar scales the one-minute average against the core
             // count: 1.0 is every core busy.
-            let cores = sample.cpu.busy_percent.len().max(1) as f64;
+            let cores = sample.cpu.online_count().max(1) as f64;
             let ratio = (sample.load_avg[0] / cores).clamp(0.0, 1.0);
             let label = format!(
                 "load {:.2} {:.2} {:.2}",
@@ -372,14 +372,6 @@ fn info_line(ui: &Ui) -> Line<'static> {
         )));
     }
     Line::from(spans)
-}
-
-pub(crate) fn cpu_percent_mean(sample: &Sample) -> Option<f64> {
-    let busy = &sample.cpu.busy_percent;
-    if busy.is_empty() {
-        return None;
-    }
-    Some(busy.iter().sum::<f64>() / busy.len() as f64)
 }
 
 /// One compact line of sensor readings, when the host reports any.

@@ -11,7 +11,7 @@ data model and one wire protocol:
   fixture, and `ztop replay` draws one.
 - **zTop for Linux** (`desktop/`) is a GTK4 desktop app that watches the
   fleet.
-- **zTop for iPad and Mac** is developed separately. It speaks the same
+- **zTop for iPhone, iPad, and Mac** is developed separately. It speaks the same
   protocol, and the Mac app embeds the `ztop` binary.
 
 [DESIGN.md](../DESIGN.md) says what zTop sets out to do. This page says how

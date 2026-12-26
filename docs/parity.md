@@ -196,9 +196,9 @@ Check an item only when it works and a test or a recorded check shows it. Add th
 - [x] Power history charts with a configurable averaging window — SoC screen draws
       the wattage history chart (fixed 60 s window; window configurability not shipped)
 - [x] Memory and swap use — SoC screen shows both (SoC memory/swap shipped earlier)
-- [x] Thermal pressure — `pmset -g therm` mapped to none/light/moderate/severe,
-      unprivileged (decision 0033); only the no-warning shape is verified live, other
-      levels render "unknown" rather than a guess
+- [x] Thermal pressure — the level macOS publishes through notify(3), as
+      none/moderate/severe, unprivileged (decision 0100); only none is verified live,
+      and the others follow the SDK's header
 - [x] Interval and color options — `-d/--delay` interval (decision 0023); theme
       (color/mono) in the F2 setup screen
 - [x] All of the above without root — every shipped source above reads
@@ -375,7 +375,7 @@ Check an item only when it works and a test or a recorded check shows it. Add th
 
 ## App
 
-The zTop app for iPad and Mac is developed separately and tracks its own items. This repository covers everything the app talks to: the agent, the hub and the protocol above.
+The zTop app for iPhone, iPad, and Mac is developed separately and tracks its own items. This repository covers everything the app talks to: the agent, the hub and the protocol above.
 
 ## zTop for Linux
 

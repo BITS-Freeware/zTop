@@ -238,13 +238,10 @@ fn connect_once(
     target: &str,
 ) -> Result<(), Box<dyn Error>> {
     let sample = collector.sample()?;
-    let cpu = if sample.cpu.busy_percent.is_empty() {
-        "-".to_string()
-    } else {
-        let mean =
-            sample.cpu.busy_percent.iter().sum::<f64>() / sample.cpu.busy_percent.len() as f64;
-        format!("{mean:.1}%")
-    };
+    let cpu = sample
+        .cpu
+        .mean_busy_percent()
+        .map_or_else(|| "-".to_string(), |mean| format!("{mean:.1}%"));
     let seconds = if sample.uptime.available {
         let total = sample.uptime.value.max(0.0) as u64;
         format!(

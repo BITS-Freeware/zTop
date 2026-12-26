@@ -11,7 +11,6 @@ use ztop_core::model::{CpuTimes, Memory};
 
 use crate::config::{self, Theme};
 use crate::draw::gauge_style;
-use crate::draw::header::cpu_percent_mean;
 use crate::draw::text::{bytes_text, metric_bytes};
 use crate::ui::Ui;
 
@@ -30,7 +29,7 @@ pub(crate) fn draw_cpu_row(frame: &mut Frame, ui: &Ui, area: ratatui::layout::Re
     // constraints (audit F-30).
     let rows = Layout::vertical(vec![Constraint::Length(1); usize::from(cpu_rows(ui))]).split(area);
     let shown = percents.len().min(CORES_PER_ROW * MAX_CORE_ROWS);
-    let mean = cpu_percent_mean(sample).unwrap_or(0.0);
+    let mean = sample.cpu.mean_busy_percent().unwrap_or(0.0);
     for (row, area) in rows.iter().enumerate() {
         let first = row * CORES_PER_ROW;
         let cores = first..(first + CORES_PER_ROW).min(shown);
@@ -58,6 +57,10 @@ pub(crate) fn draw_cpu_row(frame: &mut Frame, ui: &Ui, area: ratatui::layout::Re
             frame.render_widget(Paragraph::new(label), split[0]);
         }
         for (slot, core) in cores.enumerate() {
+            if sample.cpu.is_offline(core) {
+                frame.render_widget(Paragraph::new(format!("{core} off")), split[slot + 1]);
+                continue;
+            }
             let states = sample
                 .cpu
                 .state_percent
