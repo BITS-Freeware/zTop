@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The agent could advertise its machine over Bonjour under a wrong name, `host-2.local`, after the machine gained an address, as on Wi-Fi with IPv6 (decision 0099).
 - Read-only disk images no longer count as full disks: the snaps on Ubuntu, and the simulator and system images on a Mac (decision 0094). A disk alert fired at once on such a machine and never cleared.
 
 ## [0.3.0] - 2026-12-24

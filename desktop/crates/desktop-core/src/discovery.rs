@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
-use mdns_sd::{ServiceDaemon, ServiceEvent};
+use mdns_sd::{ServiceDaemon, ServiceEvent, instance_name_unescaped};
 use ztop_core::client::PROTOCOL_VERSION;
 
 /// The service type the agent advertises.
@@ -36,14 +36,13 @@ impl Found {
 }
 
 /// `ztop on mini._ztop._tcp.local.` is `mini`; any other instance is
-/// shown as it is.
+/// shown as it is. A dot in the machine's name arrives escaped
+/// (`mini\.local`) and is shown plain.
 pub fn display_name(fullname: &str) -> String {
-    let instance = fullname
-        .strip_suffix(SERVICE_TYPE)
-        .map_or(fullname, |s| s.trim_end_matches('.'));
+    let instance = instance_name_unescaped(fullname);
     match instance.strip_prefix("ztop on ") {
         Some(name) if !name.is_empty() => name.to_string(),
-        _ => instance.to_string(),
+        _ => instance,
     }
 }
 
@@ -157,6 +156,11 @@ mod tests {
         assert_eq!(display_name("ztop on mini._ztop._tcp.local."), "mini");
         assert_eq!(display_name("printer._ztop._tcp.local."), "printer");
         assert_eq!(display_name("ztop on ._ztop._tcp.local."), "ztop on ");
+        // A Mac's name often has a dot, which a full name escapes.
+        assert_eq!(
+            display_name(r"ztop on mini\.local._ztop._tcp.local."),
+            "mini.local"
+        );
     }
 
     #[test]
