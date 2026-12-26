@@ -6,7 +6,7 @@ use ztop_core::model::Sample;
 /// One card's figures; `None` where the host does not report it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CardSummary {
-    /// Mean busy percent over all cores, 0 to 100.
+    /// Mean busy percent over the running cores, 0 to 100.
     pub cpu_percent: Option<f64>,
     /// Used memory over total, 0 to 100.
     pub memory_percent: Option<f64>,
@@ -19,9 +19,10 @@ pub struct CardSummary {
 
 impl CardSummary {
     pub fn of(sample: &Sample) -> Self {
-        let busy = &sample.cpu.busy_percent;
-        let cpu_percent = (!busy.is_empty())
-            .then(|| (busy.iter().sum::<f64>() / busy.len() as f64).clamp(0.0, 100.0));
+        let cpu_percent = sample
+            .cpu
+            .mean_busy_percent()
+            .map(|busy| busy.clamp(0.0, 100.0));
         let memory = &sample.memory;
         let memory_percent =
             (memory.total.available && memory.used.available && memory.total.value > 0.0)
