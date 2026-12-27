@@ -20,6 +20,7 @@ use super::{
 use crate::model::{
     AppleSilicon, Cpu, CpuTimes, Disk, Gpu, Metric, NetIf, Pressure, Process, Sample, Sensors, Unit,
 };
+use crate::power::Every;
 
 /// The files of one `/sys/class` device: its directory name and the
 /// `(file name, contents)` pairs that were asked for, sorted by name.
@@ -102,6 +103,9 @@ pub(crate) struct Assembler {
     pub(crate) threads: bool,
     /// How old the last scan may be before a sample scans again.
     pub(crate) process_every: Duration,
+    /// The last temperatures, fans, and battery, and how old they may be
+    /// before a sample reads them again.
+    pub(crate) sensors: Every<Sensors>,
     /// User names by uid, resolved once each.
     users: HashMap<u64, String>,
 }
@@ -113,6 +117,7 @@ impl Default for Assembler {
             scan: None,
             threads: true,
             process_every: Duration::ZERO,
+            sensors: Every::new(Duration::ZERO),
             users: HashMap::new(),
         }
     }
@@ -176,7 +181,7 @@ impl Assembler {
         };
         let disks = self.disks(source, secs)?;
         let net = self.net(source, secs)?;
-        let sensors = sensors(source)?;
+        let sensors = self.sensors.try_get(now, || sensors(source))?;
 
         // The process list: scanned afresh unless the last scan is
         // younger than the interval asked for, in which case its rows
@@ -709,6 +714,57 @@ pub(crate) mod tests {
         assert_eq!(sensors.temps[0].celsius.value, 45.0);
         assert_eq!(sensors.fans[0].rpm.value, 1200.0);
         assert_eq!(sensors.battery.expect("a battery").percent.value, 80.0);
+    }
+
+    /// Regression (decision 0103): every sample read every sensor file,
+    /// which is slow on a machine with many of them. They are read once
+    /// per interval, and the last readings stand in between.
+    #[test]
+    fn sensors_are_read_once_per_interval() {
+        let temp = "/sys/class/hwmon/hwmon0/temp1_input";
+        let capacity = "/sys/class/power_supply/BAT0/capacity";
+        let mut host = FakeHost::new()
+            .with("/sys/class/hwmon/hwmon0/name", "chip\n")
+            .with(temp, "45000\n")
+            .with(capacity, "80\n");
+        let start = Instant::now();
+        let mut assembler = Assembler::default();
+        // What a sample shows, and how many sensor files it opened.
+        let read = |assembler: &mut Assembler, host: &FakeHost, after: u64| {
+            host.asked.borrow_mut().clear();
+            let sensors = assembler
+                .sample(host, start + Duration::from_secs(after))
+                .expect("a sample")
+                .sensors;
+            let opened = host
+                .asked
+                .borrow()
+                .iter()
+                .filter(|path| path.starts_with("/sys/class/"))
+                .count();
+            (
+                sensors.temps[0].celsius.value,
+                sensors.battery.expect("a battery").percent.value,
+                opened,
+            )
+        };
+        assert_eq!(read(&mut assembler, &host, 0), (45.0, 80.0, 3));
+        assert_eq!(
+            read(&mut assembler, &host, 1),
+            (45.0, 80.0, 3),
+            "every sample by default, as a replay needs"
+        );
+        assembler.sensors.set_every(Duration::from_secs(30));
+        host = host.with(temp, "60000\n").with(capacity, "79\n");
+        for after in 2..31 {
+            assert_eq!(read(&mut assembler, &host, after), (45.0, 80.0, 0));
+        }
+        assert_eq!(read(&mut assembler, &host, 31), (60.0, 79.0, 3));
+        // Somebody starts to watch: the readings may not be as old.
+        host = host.with(temp, "70000\n");
+        assert_eq!(read(&mut assembler, &host, 40), (60.0, 79.0, 0));
+        assembler.sensors.set_every(Duration::from_secs(5));
+        assert_eq!(read(&mut assembler, &host, 41), (70.0, 79.0, 3));
     }
 
     #[test]

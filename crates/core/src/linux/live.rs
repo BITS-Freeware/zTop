@@ -9,6 +9,13 @@ use super::assemble::{Assembler, DeviceFiles, Source};
 use crate::collector::{CollectError, Collector};
 use crate::model::{Gpu, Sample};
 
+/// How old the temperatures, the fans, and the battery may be while
+/// somebody watches, and while nobody does. Some drivers wait for the
+/// hardware on every file, and a machine can have a hundred of them
+/// (decision 0103).
+const SENSORS_EVERY: Duration = Duration::from_secs(5);
+const IDLE_SENSORS_EVERY: Duration = Duration::from_secs(30);
+
 /// Reads `/proc` and `/sys` on the running Linux host.
 ///
 /// Process CPU percentages are measured between process scans: the
@@ -22,9 +29,11 @@ pub struct LinuxCollector {
 
 impl Default for LinuxCollector {
     fn default() -> Self {
+        let mut assembler = Assembler::default();
+        assembler.sensors.set_every(SENSORS_EVERY);
         Self {
             host: Host::at("/"),
-            assembler: Assembler::default(),
+            assembler,
         }
     }
 }
@@ -36,6 +45,12 @@ impl Collector for LinuxCollector {
 
     fn want_processes_every(&mut self, interval: Duration) {
         self.assembler.process_every = interval;
+        // Nobody reads the list, so nobody watches the sensors either.
+        self.assembler.sensors.set_every(if interval.is_zero() {
+            SENSORS_EVERY
+        } else {
+            IDLE_SENSORS_EVERY
+        });
     }
 
     fn sample(&mut self) -> Result<Sample, CollectError> {
@@ -293,6 +308,39 @@ mod tests {
         let sample = collector.sample();
         let _ = fs::remove_dir_all(root);
         sample.expect("a sample")
+    }
+
+    /// The collector itself reads the sensors now and then (decision
+    /// 0103): sooner while somebody watches than while nobody does.
+    #[test]
+    fn sensors_are_older_while_nobody_watches() {
+        let temp = "sys/class/hwmon/hwmon0/temp1_input";
+        let root = fake_root("sensors", &[(temp, b"45000\n")]);
+        let mut collector = LinuxCollector {
+            host: Host::at(&root),
+            ..LinuxCollector::default()
+        };
+        let start = Instant::now();
+        let read = |collector: &mut LinuxCollector, after: Duration| {
+            collector
+                .assembler
+                .sample(&collector.host, start + after)
+                .expect("a sample")
+                .sensors
+                .temps[0]
+                .celsius
+                .value
+        };
+        let second = Duration::from_secs(1);
+        assert_eq!(read(&mut collector, Duration::ZERO), 45.0);
+        fs::write(root.join(temp), "60000\n").expect("write");
+        assert_eq!(read(&mut collector, SENSORS_EVERY - second), 45.0);
+        collector.want_processes_every(second);
+        assert_eq!(read(&mut collector, SENSORS_EVERY), 45.0);
+        assert_eq!(read(&mut collector, IDLE_SENSORS_EVERY - second), 45.0);
+        collector.want_processes_every(Duration::ZERO);
+        assert_eq!(read(&mut collector, IDLE_SENSORS_EVERY - second), 60.0);
+        let _ = fs::remove_dir_all(root);
     }
 
     /// Regression (audit F-04): `stat`, `status` and `comm` were read as

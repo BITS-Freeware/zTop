@@ -237,14 +237,25 @@ impl<T: Clone> Every<T> {
     /// The kept value while it is fresh; otherwise `read` runs once and
     /// its answer is kept from `now`.
     pub fn get(&mut self, now: std::time::Instant, read: impl FnOnce() -> T) -> T {
+        let Ok(value) = self.try_get(now, || Ok::<T, std::convert::Infallible>(read()));
+        value
+    }
+
+    /// [`Every::get`] for a read that can fail. A failure is handed on
+    /// and not kept, so the next call reads again.
+    pub fn try_get<E>(
+        &mut self,
+        now: std::time::Instant,
+        read: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
         if let Some((at, value)) = &self.last
             && now.saturating_duration_since(*at) < self.every
         {
-            return value.clone();
+            return Ok(value.clone());
         }
-        let value = read();
+        let value = read()?;
         self.last = Some((now, value.clone()));
-        value
+        Ok(value)
     }
 }
 
@@ -266,5 +277,14 @@ mod every_tests {
         assert_eq!(every.get(start + Duration::from_secs(29), || read(2)), 1);
         assert_eq!(every.get(start + Duration::from_secs(30), || read(3)), 3);
         assert_eq!(reads, 2, "one read per window");
+    }
+
+    #[test]
+    fn a_failed_read_is_not_kept() {
+        let mut every = Every::new(Duration::from_secs(30));
+        let now = Instant::now();
+        assert_eq!(every.try_get(now, || Err("no")), Err("no"));
+        assert_eq!(every.try_get(now, || Ok::<_, &str>(1)), Ok(1));
+        assert_eq!(every.try_get(now, || Err("no")), Ok(1), "still fresh");
     }
 }

@@ -76,7 +76,7 @@ const THREADS_WANTED_FOR: Duration = Duration::from_secs(30);
 /// reading every process each tick. Past it, nobody is watching the
 /// process table, and the list is refreshed every
 /// [`IDLE_PROCESS_INTERVAL`] instead; the host-wide metrics the
-/// history keeps are still sampled every tick.
+/// history keeps are still sampled every tick, all but the sensors.
 const PROCESSES_WANTED_FOR: Duration = Duration::from_secs(15);
 
 /// How often the process list is refreshed while nobody reads it.
