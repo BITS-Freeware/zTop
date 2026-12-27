@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- On Linux, temperatures, fans, and the battery are read every 5 seconds, or every 30 while nobody watches, instead of every second (decision 0103). A machine can have a hundred or more of these files, and some drivers wait for the hardware on each one.
 - The Homebrew formula builds v0.3.0.
 - A core that is switched off reads `off` in the terminal, and has no bar in zTop for Linux. Both drew it as an idle core.
 

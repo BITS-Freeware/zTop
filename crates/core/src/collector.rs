@@ -54,7 +54,8 @@ pub trait Collector {
     /// default) means every sample; a longer interval lets a collector
     /// repeat its last list in between, which the agent asks for while
     /// nobody reads the list. Host-wide metrics are read every sample
-    /// either way.
+    /// either way, except the sensors, which a collector may read less
+    /// often still (decisions 0097 and 0103).
     fn want_processes_every(&mut self, interval: std::time::Duration) {
         let _ = interval;
     }
