@@ -314,6 +314,25 @@ pub fn bind_rules(bind: std::net::IpAddr, tls: bool) -> Result<(), String> {
     }
 }
 
+/// Which of the machine's addresses the advertisement may name: only
+/// those the listener accepts. An agent on `0.0.0.0` hears nothing over
+/// IPv6, and a client that tried an advertised IPv6 address behind a
+/// firewall that drops packets waited until it timed out.
+/// `::` accepts IPv4 as well where the system maps it, so it keeps every
+/// address. So does a loopback bind: the advertisement still has to
+/// leave on a real interface for a browser on this machine to see it.
+fn advertised_interfaces(bind: std::net::IpAddr) -> mdns_sd::IfKind {
+    if bind.is_loopback() {
+        mdns_sd::IfKind::All
+    } else if !bind.is_unspecified() {
+        mdns_sd::IfKind::Addr(bind)
+    } else if bind.is_ipv4() {
+        mdns_sd::IfKind::IPv4
+    } else {
+        mdns_sd::IfKind::All
+    }
+}
+
 /// Advertise `_ztop._tcp` for this agent. The record carries the
 /// protocol version, so a browser can skip incompatible services;
 /// registration failures downgrade to a note, never to a crash — a
@@ -352,7 +371,11 @@ fn advertise_with(
         port,
         properties,
     ) {
-        Ok(info) => info.enable_addr_auto(),
+        Ok(info) => {
+            let mut info = info.enable_addr_auto();
+            info.set_interfaces(vec![advertised_interfaces(bind)]);
+            info
+        }
         Err(error) => {
             eprintln!("ztop-agent: not advertising: {error}");
             return None;
@@ -1119,13 +1142,32 @@ mod tests {
         assert!(daemon.is_none());
     }
 
+    /// Regression: an agent on `0.0.0.0` advertised the machine's IPv6
+    /// addresses too, where nothing listens.
+    #[test]
+    fn only_addresses_the_agent_listens_on_are_advertised() {
+        // The crate's type has no equality, so its text is compared.
+        for (bind, expected) in [
+            ("0.0.0.0", "IPv4"),
+            ("::", "All"),
+            ("192.0.2.10", "Addr(192.0.2.10)"),
+            ("2001:db8::10", "Addr(2001:db8::10)"),
+            // Found by a browser on this machine, which knows its own name.
+            ("127.0.0.1", "All"),
+            ("::1", "All"),
+        ] {
+            let kind = super::advertised_interfaces(bind.parse().unwrap());
+            assert_eq!(format!("{kind:?}"), expected, "{bind}");
+        }
+    }
+
     /// A live register-and-browse round trip; ignored because it needs
     /// working multicast, which CI containers do not promise. Run it
     /// where Bonjour works: `cargo test -p ztop-agent -- --ignored`.
     #[tokio::test]
     #[ignore = "needs working multicast: run on a real desktop host"]
     async fn the_agent_is_discoverable_over_bonjour() {
-        let bind: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let bind: std::net::IpAddr = "0.0.0.0".parse().unwrap();
         let daemon = super::advertise(bind, 0).expect("a daemon");
         let browser = daemon.browse("_ztop._tcp.local.").expect("browser");
         let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -1133,7 +1175,7 @@ mod tests {
                 if let mdns_sd::ServiceEvent::ServiceResolved(info) = event
                     && info.get_fullname().starts_with("ztop on ")
                 {
-                    return true;
+                    return info.get_addresses().iter().all(|address| address.is_ipv4());
                 }
             }
             false
@@ -1142,7 +1184,10 @@ mod tests {
         .unwrap_or(false);
         let _ = daemon.stop_browse("_ztop._tcp.local.");
         let _ = daemon.shutdown();
-        assert!(found, "the advertised ztop service was not browsed back");
+        assert!(
+            found,
+            "the advertised ztop service was not browsed back, or named an IPv6 address"
+        );
     }
 
     #[tokio::test]
