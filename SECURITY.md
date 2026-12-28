@@ -2,16 +2,15 @@
 
 ## Supported versions
 
-| Version | Supported |
-| --- | --- |
-| 0.3.x | yes |
-| 0.2.x | no |
-| 0.1.x | no |
+The [latest release](https://github.com/BITS-Freeware/zTop/releases/latest)
+gets security fixes, which come out as a new release. Older versions don't
+get them, so keep zTop up to date.
 
 ## Reporting a vulnerability
 
-Use GitHub's private vulnerability reporting for this repository (the
-Security tab's "Report a vulnerability" button). Do not open a public issue
+Use GitHub's private vulnerability reporting for this repository:
+[report a vulnerability](https://github.com/BITS-Freeware/zTop/security/advisories/new),
+or the same button on the Security tab. Do not open a public issue
 for anything exploitable. Reports are read and fixed by the maintainer; you
 will be credited in the changelog if you want to be.
 
