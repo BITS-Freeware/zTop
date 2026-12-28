@@ -13,6 +13,7 @@
 //! Prometheus scraper (decision 0091).
 
 pub mod auth;
+mod bonjour;
 mod history;
 pub mod notice;
 pub mod pair_socket;
@@ -314,88 +315,6 @@ pub fn bind_rules(bind: std::net::IpAddr, tls: bool) -> Result<(), String> {
     }
 }
 
-/// Which of the machine's addresses the advertisement may name: only
-/// those the listener accepts. An agent on `0.0.0.0` hears nothing over
-/// IPv6, and a client that tried an advertised IPv6 address behind a
-/// firewall that drops packets waited until it timed out.
-/// `::` accepts IPv4 as well where the system maps it, so it keeps every
-/// address. So does a loopback bind: the advertisement still has to
-/// leave on a real interface for a browser on this machine to see it.
-fn advertised_interfaces(bind: std::net::IpAddr) -> mdns_sd::IfKind {
-    if bind.is_loopback() {
-        mdns_sd::IfKind::All
-    } else if !bind.is_unspecified() {
-        mdns_sd::IfKind::Addr(bind)
-    } else if bind.is_ipv4() {
-        mdns_sd::IfKind::IPv4
-    } else {
-        mdns_sd::IfKind::All
-    }
-}
-
-/// Advertise `_ztop._tcp` for this agent. The record carries the
-/// protocol version, so a browser can skip incompatible services;
-/// registration failures downgrade to a note, never to a crash — a
-/// machine without multicast routes still serves its agents. `None`
-/// means nothing is advertised.
-fn advertise(bind: std::net::IpAddr, port: u16) -> Option<mdns_sd::ServiceDaemon> {
-    advertise_with(bind, port, mdns_sd::ServiceDaemon::new)
-}
-
-/// [`advertise`] with the daemon's constructor passed in, so a test can
-/// make it fail. Before this (audit M5) a failed first start was
-/// retried with `.expect("fresh daemon")`, which usually failed the
-/// same way and crashed the agent; under launchd's `KeepAlive` that was
-/// a restart loop.
-fn advertise_with(
-    bind: std::net::IpAddr,
-    port: u16,
-    new_daemon: impl FnOnce() -> Result<mdns_sd::ServiceDaemon, mdns_sd::Error>,
-) -> Option<mdns_sd::ServiceDaemon> {
-    let name = ztop_core::host::hostname();
-    let instance = format!("ztop on {name}");
-    let mdns_name = if name.contains('.') {
-        name
-    } else {
-        format!("{name}.local.")
-    };
-    let properties = std::collections::HashMap::from([(
-        "protocol".to_string(),
-        ztop_core::client::PROTOCOL_VERSION.to_string(),
-    )]);
-    let info = match mdns_sd::ServiceInfo::new(
-        "_ztop._tcp.local.",
-        &instance,
-        &mdns_name,
-        bind,
-        port,
-        properties,
-    ) {
-        Ok(info) => {
-            let mut info = info.enable_addr_auto();
-            info.set_interfaces(vec![advertised_interfaces(bind)]);
-            info
-        }
-        Err(error) => {
-            eprintln!("ztop-agent: not advertising: {error}");
-            return None;
-        }
-    };
-    let daemon = match new_daemon() {
-        Ok(daemon) => daemon,
-        Err(error) => {
-            eprintln!("ztop-agent: not advertising: {error}");
-            return None;
-        }
-    };
-    if let Err(error) = daemon.register(info) {
-        eprintln!("ztop-agent: not advertising: {error}");
-        let _ = daemon.shutdown();
-        return None;
-    }
-    Some(daemon)
-}
-
 /// Serve the agent protocol on `bind:port` until the process is
 /// stopped, sampling the host on [`DEFAULT_INTERVAL`] in the background.
 /// With `pair`, print a pairing code the person can trade for a token;
@@ -478,14 +397,15 @@ pub async fn serve(
         issue,
     }
     .open()?;
-    // The advertisement lasts as long as the daemon handle: dropping it
-    // unregisters, so keep it in scope for the whole serve.
-    let _mdns = if tls && should_advertise {
-        advertise(bind, port)
+    let serving = serving::serve(listener, config, router(state));
+    if tls && should_advertise {
+        tokio::select! {
+            result = serving => result,
+            never = bonjour::keep_advertising(bind, port) => match never {},
+        }
     } else {
-        None
-    };
-    serving::serve(listener, config, router(state)).await
+        serving.await
+    }
 }
 
 /// Serve the router over an already-bound listener: the seam the
@@ -1131,63 +1051,6 @@ mod tests {
         assert!(super::bind_rules("192.0.2.10".parse().unwrap(), true).is_ok());
         let message = super::bind_rules("192.0.2.10".parse().unwrap(), false).expect_err("refused");
         assert!(message.contains("--tls"), "{message}");
-    }
-
-    /// Regression (audit M5): a daemon that fails to start meant a
-    /// panic in the agent; now it means no advertisement.
-    #[test]
-    fn a_failed_mdns_start_skips_advertising_instead_of_crashing() {
-        let bind: std::net::IpAddr = "127.0.0.1".parse().unwrap();
-        let daemon = super::advertise_with(bind, 0, || Err(mdns_sd::Error::Again));
-        assert!(daemon.is_none());
-    }
-
-    /// Regression: an agent on `0.0.0.0` advertised the machine's IPv6
-    /// addresses too, where nothing listens.
-    #[test]
-    fn only_addresses_the_agent_listens_on_are_advertised() {
-        // The crate's type has no equality, so its text is compared.
-        for (bind, expected) in [
-            ("0.0.0.0", "IPv4"),
-            ("::", "All"),
-            ("192.0.2.10", "Addr(192.0.2.10)"),
-            ("2001:db8::10", "Addr(2001:db8::10)"),
-            // Found by a browser on this machine, which knows its own name.
-            ("127.0.0.1", "All"),
-            ("::1", "All"),
-        ] {
-            let kind = super::advertised_interfaces(bind.parse().unwrap());
-            assert_eq!(format!("{kind:?}"), expected, "{bind}");
-        }
-    }
-
-    /// A live register-and-browse round trip; ignored because it needs
-    /// working multicast, which CI containers do not promise. Run it
-    /// where Bonjour works: `cargo test -p ztop-agent -- --ignored`.
-    #[tokio::test]
-    #[ignore = "needs working multicast: run on a real desktop host"]
-    async fn the_agent_is_discoverable_over_bonjour() {
-        let bind: std::net::IpAddr = "0.0.0.0".parse().unwrap();
-        let daemon = super::advertise(bind, 0).expect("a daemon");
-        let browser = daemon.browse("_ztop._tcp.local.").expect("browser");
-        let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while let Ok(event) = browser.recv_async().await {
-                if let mdns_sd::ServiceEvent::ServiceResolved(info) = event
-                    && info.get_fullname().starts_with("ztop on ")
-                {
-                    return info.get_addresses().iter().all(|address| address.is_ipv4());
-                }
-            }
-            false
-        })
-        .await
-        .unwrap_or(false);
-        let _ = daemon.stop_browse("_ztop._tcp.local.");
-        let _ = daemon.shutdown();
-        assert!(
-            found,
-            "the advertised ztop service was not browsed back, or named an IPv6 address"
-        );
     }
 
     #[tokio::test]
