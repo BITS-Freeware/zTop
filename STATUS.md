@@ -3,7 +3,7 @@
 Updated after every working session.
 
 - **Current milestone:** zTop for Linux is complete through L5 (packaging); next, the first AUR upload and the recorded runs on real hardware.
-- **Last done:** release 0.3.0: the macOS power collector's crash fix, `GET /metrics` for Prometheus, temperatures on every Apple chip, about half the CPU time on a Mac, and the fourth review's fixes.
+- **Last done:** release 0.3.1: an idle agent no longer climbs to a full core over days through Bonjour, Linux sensors are read less often, and several corrections for Macs and for cores that are switched off.
 - **Next step:** the first release published to the signed pacman repository (decision 0098); the first AUR upload of `ztop-monitor` and `ztop-desktop` from the `v0.3.0` tag (`packaging/arch/prepare-aur.sh`); a recorded detail run on a machine with temperature sensors and fans; measure the agent's budget over a full hour on a busy Linux host, and record it.
 - **Blocked on:** the first AUR upload: the AUR is not accepting new account registrations (2026-12-15), so it waits until they reopen.
 
@@ -12,6 +12,7 @@ Updated after every working session.
 Newest first. One or two lines per session: what changed, what is next.
 
 - 2026-12-28 (security policy): `SECURITY.md` says that the latest release gets the security fixes, in place of a table of versions that each release had to edit, and links straight to the private report form. Next: unchanged.
+- 2026-12-28 (release 0.3.1): Versions move to 0.3.1 for the fixes since 0.3.0. Next: the Homebrew formula, the apt repository, the first publish of the signed pacman repository, and a measurement on the older Mac with Linux.
 - 2026-12-27 (Bonjour watch): 0.3.0 climbed to 38% of a core and 182 MB after three idle days on an older Mac with Linux, all of it in the Bonjour library's thread. The agent now checks every 10 minutes what the library holds and starts the advertisement afresh over 5,000 records (decision 0104), with regression tests. A flood of records confirmed it. Which records piled up on that machine is still open. Next: that answer.
 - 2026-12-27 (Linux sensors): On Linux, temperatures, fans, and the battery are read every 5 seconds, or every 30 while nobody watches (decision 0103). Every sample opened them all, 160 to 300 files on two older Macs that run Linux, where the agent's sampler took 2.0% and 2.7% of a core with nobody connected. Two regression tests count the reads. Not yet measured on such a machine. Next: that measurement.
 - 2026-12-26 (Bonjour): `mdns-sd` moves from 0.21.7 to 0.23.1 in both workspaces (decision 0099). The old version could take the machine's own address for a rival's and advertise it as `host-2.local`; reproduced with 0.3.0 in a network namespace, gone with the new version. The Linux app's add-host list shows a dotted machine name without its escapes, with a regression test. Next: unchanged.
