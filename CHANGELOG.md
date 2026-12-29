@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-28
+
 ### Added
 
 - A signed and notarized `ztop` for Mac, from 0.3.0 on, as a [download](https://downloads.bristleconeit.com/ztop/mac/cli/ztop-latest-macos.zip) for Apple silicon and Intel. [packaging/README.md](packaging/README.md) has the steps.
