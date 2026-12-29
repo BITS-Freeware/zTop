@@ -11,6 +11,7 @@ Updated after every working session.
 
 Newest first. One or two lines per session: what changed, what is next.
 
+- 2026-12-29 (cryptography rule): `AGENTS.md` says to use only published protocols from maintained libraries for encryption, signing, and keys. A read of the code found nothing to change: TLS 1.3 comes from `rustls` with `ring`, certificates from `rcgen`, and hashes from `sha2`. Next: unchanged.
 - 2026-12-28 (security policy): `SECURITY.md` says that the latest release gets the security fixes, in place of a table of versions that each release had to edit, and links straight to the private report form. Next: unchanged.
 - 2026-12-27 (Bonjour watch): 0.3.0 climbed to 38% of a core and 182 MB after three idle days on an older Mac with Linux, all of it in the Bonjour library's thread. The agent now checks every 10 minutes what the library holds and starts the advertisement afresh over 5,000 records (decision 0104), with regression tests. A flood of records confirmed it. Which records piled up on that machine is still open. Next: that answer.
 - 2026-12-27 (Linux sensors): On Linux, temperatures, fans, and the battery are read every 5 seconds, or every 30 while nobody watches (decision 0103). Every sample opened them all, 160 to 300 files on two older Macs that run Linux, where the agent's sampler took 2.0% and 2.7% of a core with nobody connected. Two regression tests count the reads. Not yet measured on such a machine. Next: that measurement.
